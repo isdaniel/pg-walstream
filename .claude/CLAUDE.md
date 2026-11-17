@@ -67,7 +67,7 @@ src/
     ├── mod.rs
     ├── commands.rs  # replication commands both backends share (`replication_commands!`, expanded inside each backend's inherent impl), `server_failure`
     ├── libpq.rs     # libpq FFI backend (opt-in)
-    └── native/      # Pure-Rust rustls-tls backend (default)
+    └── native/      # Pure-Rust rustls-tls backend (default); a `/dir` host is a Unix-domain socket (`Transport::Unix`, no TLS, as libpq)
         ├── error.rs     # ErrorResponse parsing: `error_frame` (whole frame), `parse_error_fields` (payload)
         ├── wire.rs      # Frame builders + `#[cfg(test)] testing` (frames shared by native tests)
         └── copy_out.rs  # CopyOut state machine (separate from copy.rs)
