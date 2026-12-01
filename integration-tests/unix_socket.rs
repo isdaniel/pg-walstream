@@ -9,14 +9,19 @@
 //! Requires PostgreSQL with `wal_level=logical` whose socket directory is visible
 //! to the test (for the official image, bind-mount `/var/run/postgresql`), the
 //! directory in `PG_UNIX_SOCKET_DIR`, and `DATABASE_URL_REGULAR` over TCP.
+//! `DATABASE_URL` (replication mode, over TCP) is for the slot guard's cleanup.
 //!
 //! ```bash
 //! export PG_UNIX_SOCKET_DIR=/tmp/pg-socket
+//! export DATABASE_URL="postgresql://postgres:postgres@localhost:5432/test_walstream?replication=database"
 //! export DATABASE_URL_REGULAR="postgresql://postgres:postgres@localhost:5432/test_walstream"
 //! cargo test --test unix_socket -- --ignored --nocapture --test-threads=1
 //! cargo test --test unix_socket --no-default-features --features libpq -- --ignored --nocapture --test-threads=1
 //! ```
 
+mod common;
+
+use common::{value, WaitingSlotGuard};
 use core::time::Duration;
 use pg_walstream::{
     CancellationToken, EventType, LogicalReplicationStream, PgReplicationConnection,
@@ -37,12 +42,6 @@ fn tcp_conn_string(dbname: &str) -> String {
         "postgresql://postgres:postgres@localhost:5432/test_walstream".to_string()
     });
     url.replace("/test_walstream", &format!("/{dbname}"))
-}
-
-fn value(conn: &mut PgReplicationConnection, sql: &str) -> Option<String> {
-    conn.exec(sql)
-        .unwrap_or_else(|e| panic!("{sql}: {e}"))
-        .get_value(0, 0)
 }
 
 /// `id` of the next `Insert`, or a failure when none arrives in time.
@@ -112,6 +111,9 @@ async fn a_stream_over_the_socket_receives_changes_and_reconnects() {
         value(&mut admin, &sql);
     }
 
+    // Declared before the stream, so a failed assertion drops the slot after the stream.
+    let _slot_guard = WaitingSlotGuard(SLOT);
+
     let config = ReplicationStreamConfig::builder(SLOT, SLOT).with_retry_config(RetryConfig {
         max_attempts: 5,
         ..RetryConfig::default()
@@ -167,13 +169,6 @@ async fn a_stream_over_the_socket_receives_changes_and_reconnects() {
 
     stream.stop().await.expect("stop");
     drop(stream);
-    for _ in 0..100 {
-        let dropped = admin.exec(&format!("SELECT pg_drop_replication_slot('{SLOT}')"));
-        if dropped.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
     let _ = admin.exec(&format!(
         "DROP PUBLICATION IF EXISTS {SLOT}; DROP TABLE IF EXISTS {SLOT}"
     ));

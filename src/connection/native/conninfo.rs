@@ -233,9 +233,9 @@ impl ConnInfo {
             }
             (addr.to_string(), port)
         } else if let Some((h, p)) = host_port.rsplit_once(':') {
-            (url_decode(h), parse_port(p)?)
+            (url_decode_host(h)?, parse_port(p)?)
         } else {
-            (url_decode(host_port), 5432)
+            (url_decode_host(host_port)?, 5432)
         };
 
         // Split db from query params. The user fallback is applied AFTER the
@@ -380,6 +380,7 @@ impl ConnInfo {
 #[derive(Default)]
 struct RawOpts {
     host: Option<String>,
+    hostaddr: Option<String>,
     port: Option<u16>,
     user: Option<String>,
     password: Option<String>,
@@ -413,7 +414,8 @@ impl RawOpts {
             // `conninfo_uri_parse_options`, which stores host/port/dbname before
             // calling `conninfo_uri_parse_params`. Without this the unknown-key
             // error below would reject a legal URI.
-            "host" | "hostaddr" => self.host = Some(val.to_string()),
+            "host" => self.host = Some(val.to_string()),
+            "hostaddr" => self.hostaddr = Some(val.to_string()),
             "port" => self.port = Some(parse_port(val)?),
             "user" => self.user = Some(val.to_string()),
             "password" => self.password = Some(val.to_string()),
@@ -486,7 +488,13 @@ impl RawOpts {
         );
 
         Ok(ConnInfo {
-            host: self.host.unwrap_or_else(|| "localhost".to_string()),
+            // As in libpq, a non-empty `hostaddr` is the address to connect to whatever
+            // `host` says or where it comes in the string, so `host=/dir hostaddr=ip` is TCP.
+            host: self
+                .hostaddr
+                .filter(|addr| !addr.is_empty())
+                .or(self.host)
+                .unwrap_or_else(|| "localhost".to_string()),
             port: self.port.unwrap_or(5432),
             dbname: self.dbname.unwrap_or_else(|| user.clone()),
             user,
@@ -893,6 +901,20 @@ fn parse_ssl_negotiation(s: &str) -> Result<SslNegotiation, ReplicationError> {
 ///
 /// `%00` therefore still decodes to a real NUL here, but it no longer reaches the wire: `wire::build_startup_message` rejects a NUL in any key or value, so `postgresql://u%00replication%00database@h/db` fails with a `Config` error instead of injecting startup parameters. Guarding there rather than here covers the key-value syntax too, which has no escape sequence to intercept.
 fn url_decode(s: &str) -> String {
+    String::from_utf8_lossy(&url_decode_bytes(s)).into_owned()
+}
+
+/// [`url_decode`] for a host, refusing what it would rewrite: a socket directory is a
+/// path, and `%FF` quietly becoming U+FFFD would connect to a different directory.
+fn url_decode_host(s: &str) -> Result<String, ReplicationError> {
+    String::from_utf8(url_decode_bytes(s)).map_err(|_| {
+        ReplicationError::config(format!(
+            "host is not valid UTF-8 once percent-decoded: \"{s}\""
+        ))
+    })
+}
+
+fn url_decode_bytes(s: &str) -> Vec<u8> {
     #[inline]
     fn hex_val(b: u8) -> Option<u8> {
         match b {
@@ -920,7 +942,7 @@ fn url_decode(s: &str) -> String {
         i += 1;
     }
 
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 #[cfg(test)]
@@ -2089,6 +2111,48 @@ mod tests {
             let ci = ConnInfo::parse(dsn).unwrap();
             assert_eq!((ci.host.as_str(), ci.port), (host, port), "{dsn}");
         }
+    }
+
+    /// A non-empty `hostaddr` is the address to connect to, whatever `host` says and
+    /// in either order, as in libpq (psql 17: `hostaddr=127.0.0.1 host=/tmp` connects over
+    /// TCP). So it must never fall back to a `/dir` socket host; an empty one is ignored.
+    #[test]
+    fn a_hostaddr_wins_over_host_in_either_order() {
+        for (dsn, host) in [
+            ("hostaddr=192.0.2.10 host=/tmp/x", "192.0.2.10"),
+            ("host=/tmp/x hostaddr=192.0.2.10", "192.0.2.10"),
+            ("host=db.example.com hostaddr=10.0.0.5", "10.0.0.5"),
+            ("hostaddr=10.0.0.5 host=db.example.com", "10.0.0.5"),
+            (
+                "postgresql:///db?hostaddr=192.0.2.10&host=/tmp/x",
+                "192.0.2.10",
+            ),
+            ("host=db.example.com hostaddr=''", "db.example.com"),
+            ("host=/tmp/x hostaddr=''", "/tmp/x"),
+        ] {
+            assert_eq!(ConnInfo::parse(dsn).unwrap().host, host, "{dsn}");
+        }
+    }
+
+    /// The host of a URI is percent-decoded into a `String`, so one that is not UTF-8
+    /// (a socket directory named by raw bytes) is refused: `%FF` must not turn into
+    /// U+FFFD and reach a different directory. A UTF-8 one decodes as usual.
+    #[test]
+    fn a_uri_host_that_is_not_utf8_is_rejected() {
+        for dsn in [
+            "postgresql://%2Ftmp%2Fpg%FF/db",
+            "postgresql://%2Ftmp%2Fpg%FF:5433/db",
+        ] {
+            let err = ConnInfo::parse(dsn).unwrap_err();
+            assert!(matches!(err, ReplicationError::Config(_)), "{dsn}: {err:?}");
+            assert!(err.to_string().contains("not valid UTF-8"), "{dsn}: {err}");
+        }
+        assert_eq!(
+            ConnInfo::parse("postgresql://%2Ftmp%2Fp%C3%A9/db")
+                .unwrap()
+                .host,
+            "/tmp/pé"
+        );
     }
 
     /// An empty host still means `localhost`: libpq's default socket directory is
