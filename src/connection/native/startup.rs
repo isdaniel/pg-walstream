@@ -282,9 +282,13 @@ async fn connect_inner(info: &ConnInfo) -> Result<(Transport, i32, BytesMut), Re
 async fn connect_unix(info: &ConnInfo) -> Result<(Transport, i32, BytesMut), ReplicationError> {
     let path = format!("{}/.s.PGSQL.{}", info.host, info.port);
     let stream = UnixStream::connect(&path).await.map_err(|e| {
-        ReplicationError::transient_connection(format!(
-            "Failed to connect to Unix socket {path}: {e}"
-        ))
+        let message = format!("Failed to connect to Unix socket {path}: {e}");
+        // An overlong path or an embedded NUL can never connect, so retrying only delays the error.
+        if e.kind() == std::io::ErrorKind::InvalidInput {
+            ReplicationError::config(message)
+        } else {
+            ReplicationError::transient_connection(message)
+        }
     })?;
 
     let mut transport = Transport::Unix(stream);
@@ -1581,6 +1585,19 @@ mod tests {
                 .contains("/nonexistent-pgws-dir/.s.PGSQL.5432"),
             "{err}"
         );
+    }
+
+    /// A path no socket can have (past `sun_path`, or holding a NUL) is a configuration
+    /// error: retrying cannot change it, and `Config` is what stops the retry loop.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unusable_unix_socket_path_is_a_config_error() {
+        for host in ["/".to_string() + &"d".repeat(200), "/tmp/a\0b".to_string()] {
+            let mut info = test_conninfo(SslMode::Prefer, None);
+            info.host = host;
+            let err = connect(&info).await.err().expect("never connects");
+            assert!(matches!(err, ReplicationError::Config(..)), "{err:?}");
+        }
     }
 
     /// Reads the option back off a real socket, so it fails on the two traps the
