@@ -18,7 +18,7 @@ members = ["macros"]
 exclude = ["examples", "fuzz", "load-tests"]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 authors = ["danielshih <dog830228@gmail.com>"]
 license = "BSD-3-Clause"
@@ -27,7 +27,7 @@ homepage = "https://github.com/isdaniel/pg-walstream"
 rust-version = "1.88"
 
 [workspace.dependencies]
-pg-walstream-macros = { path = "macros", version = "=0.10.0" }
+pg-walstream-macros = { path = "macros", version = "=0.11.0" }
 
 [dependencies]
 tokio = { version = "1.54.1", features = ["io-util", "net", "time", "macros", "rt", "rt-multi-thread"], optional = true }
@@ -43,7 +43,7 @@ sqlstate = "0.2"
 pg-walstream-macros = { workspace = true, optional = true }
 
 # libpq backend (opt-in) — pq-sys: raw FFI to the system libpq via pkg-config, with pre-generated bindings (no libclang/bindgen at build time).
-pq-sys = { version = "0.7.9", optional = true }
+pq-sys = { version = "0.7.10", optional = true }
 
 # rustls-tls
 tokio-rustls = { version = "0.26.6", optional = true }
