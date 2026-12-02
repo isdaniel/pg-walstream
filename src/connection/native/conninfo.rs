@@ -8,8 +8,10 @@ use crate::error::ReplicationError;
 /// Parsed connection configuration.
 #[derive(Clone)]
 pub(crate) struct ConnInfo {
-    /// Server name or address. A value starting with `/` is the directory of a Unix-domain socket, `<host>/.s.PGSQL.<port>`, as in libpq. Empty means `localhost`, not libpq's default socket directory.
+    /// Server name. A value starting with `/` is the directory of a Unix-domain socket, `<host>/.s.PGSQL.<port>`, as in libpq. Empty means `localhost`, not libpq's default socket directory. It is what the server's certificate is checked against; use [`address`](Self::address) to connect.
     pub(super) host: String,
+    /// libpq's `hostaddr`, when non-empty: the address to connect to, whatever `host` says. `None` connects to `host`.
+    pub(super) hostaddr: Option<String>,
     pub(super) port: u16,
     pub(super) user: String,
     pub(super) password: Option<String>,
@@ -97,6 +99,7 @@ impl std::fmt::Debug for ConnInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnInfo")
             .field("host", &self.host)
+            .field("hostaddr", &self.hostaddr)
             .field("port", &self.port)
             .field("user", &self.user)
             .field(
@@ -134,6 +137,20 @@ impl std::fmt::Debug for ConnInfo {
 }
 
 impl ConnInfo {
+    /// Where to connect: `hostaddr` when given, else `host`.
+    pub(super) fn address(&self) -> &str {
+        self.hostaddr.as_deref().unwrap_or(&self.host)
+    }
+
+    /// The name the server's certificate is checked against: `host`, as in libpq, never `hostaddr`. A socket directory or an empty `host` is no name, so the address stands in.
+    pub(super) fn tls_name(&self) -> &str {
+        if self.host.is_empty() || self.host.starts_with('/') {
+            self.address()
+        } else {
+            &self.host
+        }
+    }
+
     pub(crate) fn parse(conninfo: &str) -> Result<Self, ReplicationError> {
         let info = if conninfo.starts_with("postgresql://") || conninfo.starts_with("postgres://") {
             Self::parse_uri(conninfo)?
@@ -487,14 +504,17 @@ impl RawOpts {
             self.options,
         );
 
+        // As in libpq, a non-empty `hostaddr` is where to connect whatever `host` says or where
+        // it comes in the string, so `host=/dir hostaddr=ip` is TCP; `host` stays the name the
+        // certificate is checked against. With only a `hostaddr`, it is also the name.
+        let hostaddr = self.hostaddr.filter(|addr| !addr.is_empty());
+
         Ok(ConnInfo {
-            // As in libpq, a non-empty `hostaddr` is the address to connect to whatever
-            // `host` says or where it comes in the string, so `host=/dir hostaddr=ip` is TCP.
             host: self
-                .hostaddr
-                .filter(|addr| !addr.is_empty())
-                .or(self.host)
+                .host
+                .or_else(|| hostaddr.clone())
                 .unwrap_or_else(|| "localhost".to_string()),
+            hostaddr,
             port: self.port.unwrap_or(5432),
             dbname: self.dbname.unwrap_or_else(|| user.clone()),
             user,
@@ -2116,21 +2136,54 @@ mod tests {
     /// A non-empty `hostaddr` is the address to connect to, whatever `host` says and
     /// in either order, as in libpq (psql 17: `hostaddr=127.0.0.1 host=/tmp` connects over
     /// TCP). So it must never fall back to a `/dir` socket host; an empty one is ignored.
+    /// The certificate is still checked against `host`, never the address
+    /// (`hostaddr=127.0.0.1 host=localhost sslmode=verify-full` needs a certificate for
+    /// `localhost`), unless `host` is no name: a socket directory, empty or not given.
     #[test]
-    fn a_hostaddr_wins_over_host_in_either_order() {
-        for (dsn, host) in [
-            ("hostaddr=192.0.2.10 host=/tmp/x", "192.0.2.10"),
-            ("host=/tmp/x hostaddr=192.0.2.10", "192.0.2.10"),
-            ("host=db.example.com hostaddr=10.0.0.5", "10.0.0.5"),
-            ("hostaddr=10.0.0.5 host=db.example.com", "10.0.0.5"),
+    fn a_hostaddr_is_where_to_connect_and_host_is_who_to_trust() {
+        // (dsn, where to connect, name the certificate is checked against)
+        for (dsn, address, tls_name) in [
+            (
+                "hostaddr=192.0.2.10 host=/tmp/x",
+                "192.0.2.10",
+                "192.0.2.10",
+            ),
+            (
+                "host=/tmp/x hostaddr=192.0.2.10",
+                "192.0.2.10",
+                "192.0.2.10",
+            ),
+            (
+                "host=db.example.com hostaddr=10.0.0.5",
+                "10.0.0.5",
+                "db.example.com",
+            ),
+            (
+                "hostaddr=10.0.0.5 host=db.example.com",
+                "10.0.0.5",
+                "db.example.com",
+            ),
             (
                 "postgresql:///db?hostaddr=192.0.2.10&host=/tmp/x",
                 "192.0.2.10",
+                "192.0.2.10",
             ),
-            ("host=db.example.com hostaddr=''", "db.example.com"),
-            ("host=/tmp/x hostaddr=''", "/tmp/x"),
+            (
+                "postgresql:///db?hostaddr=10.0.0.5&host=db.example.com",
+                "10.0.0.5",
+                "db.example.com",
+            ),
+            ("hostaddr=10.0.0.5", "10.0.0.5", "10.0.0.5"),
+            ("hostaddr=10.0.0.5 host=''", "10.0.0.5", "10.0.0.5"),
+            (
+                "host=db.example.com hostaddr=''",
+                "db.example.com",
+                "db.example.com",
+            ),
+            ("host=/tmp/x hostaddr=''", "/tmp/x", "/tmp/x"),
         ] {
-            assert_eq!(ConnInfo::parse(dsn).unwrap().host, host, "{dsn}");
+            let ci = ConnInfo::parse(dsn).unwrap();
+            assert_eq!((ci.address(), ci.tls_name()), (address, tls_name), "{dsn}");
         }
     }
 

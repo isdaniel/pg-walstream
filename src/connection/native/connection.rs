@@ -11,7 +11,7 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::conninfo::ConnInfo;
 use super::startup::{self, Transport};
@@ -623,6 +623,26 @@ where
     }
 }
 
+/// Whether a read here would stall: the socket is registered with `handle`'s reactor, and a current-thread runtime turns its reactor only while it is running, so a read from any other runtime (or none) waits for a runtime that may be idle.
+fn stalls_off_creating_runtime(handle: &tokio::runtime::Handle) -> bool {
+    handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+        && tokio::runtime::Handle::try_current().map_or(true, |cur| cur.id() != handle.id())
+}
+
+/// The silent hang of such a read is the failure, so name it, once, while it can still be fixed.
+#[cold]
+#[inline(never)]
+fn warn_if_read_off_creating_runtime(handle: &tokio::runtime::Handle) {
+    if stalls_off_creating_runtime(handle) {
+        warn!(
+            "this stream's connection was created on a current-thread runtime and is being read \
+             from another runtime (or outside one): it makes progress only while the creating \
+             runtime is running. Read it there, or build the stream with \
+             `ReplicationStreamConfig::with_dedicated_io_thread(true)`"
+        );
+    }
+}
+
 /// How a `NativeConnection` drives its socket I/O.
 ///
 /// `Inline` runs the connection's `Worker` directly on the caller's runtime, chosen on a multi-thread runtime, where this is safe and avoids the cross-thread channel/second-reactor cost, and on any runtime for a stream's own connection ([`NativeConnection::connect_async_nonblocking`]), which never calls a blocking method. `Threaded` keeps the dedicated worker-thread bridge, used by `connect` and `connect_async` on a current-thread runtime (where the inline `run_sync` `block_in_place` would panic) and with no ambient runtime (where a per-call temporary runtime would orphan the socket). The Inline variant owns a `Worker` (large `Transport`) on the I/O hot path; boxing it would add a pointer indirection to every read, so the size gap with the channel-only Threaded variant is an intentional tradeoff (cf. `Transport`).
@@ -634,6 +654,8 @@ enum Driver {
         pending: VecDeque<Bytes>,
         /// The runtime the socket was created on; `run_sync` always drives sync I/O on it so the socket never ends up on a foreign or temporary reactor (see `run_sync`).
         handle: tokio::runtime::Handle,
+        /// Whether the first stream read has checked it runs on `handle`'s runtime.
+        runtime_checked: bool,
     },
     /// Worker lives on its own thread; commands cross `cmd_tx`, batches `batch_rx`.
     Threaded {
@@ -808,6 +830,7 @@ impl NativeConnection {
                 worker,
                 pending: VecDeque::with_capacity(256),
                 handle,
+                runtime_checked: false,
             },
             server_ver,
             copy: CopyMode::Idle,
@@ -1143,8 +1166,15 @@ impl NativeConnection {
             // Inline: read directly on the caller's runtime. `copy::get_copy_data`
             // serves from `pending` first, then reads+drains the socket.
             Driver::Inline {
-                worker, pending, ..
+                worker,
+                pending,
+                handle,
+                runtime_checked,
             } => {
+                if !*runtime_checked {
+                    *runtime_checked = true;
+                    warn_if_read_off_creating_runtime(handle);
+                }
                 let result = copy::get_copy_data(
                     &mut worker.transport,
                     &mut worker.read_buf,
@@ -1560,6 +1590,7 @@ impl NativeConnection {
                 worker,
                 pending,
                 handle,
+                ..
             } => {
                 // Best-effort graceful shutdown (CopyDone + Terminate) on the
                 // connection's original runtime. `close` only borrows the worker, so we can block to completion in the cases where that is safe:
@@ -1716,6 +1747,7 @@ impl NativeConnection {
                 worker,
                 pending: VecDeque::new(),
                 handle,
+                runtime_checked: false,
             },
             server_ver,
             copy: CopyMode::Idle,
@@ -1777,6 +1809,32 @@ mod tests {
 
     fn quote_sql_identifier(identifier: &str) -> String {
         crate::sql_builder::quote_ident(identifier).unwrap()
+    }
+
+    /// A current-thread runtime turns its reactor only while it runs, so only a read off *that*
+    /// runtime stalls; a multi-thread runtime drives its own reactor from its workers.
+    #[test]
+    fn only_a_read_off_a_current_thread_runtime_stalls() {
+        let current = || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+        };
+        let (a, b) = (current(), current());
+        let multi = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let (on_a, on_multi) = (a.handle().clone(), multi.handle().clone());
+
+        assert!(!a.block_on(async { stalls_off_creating_runtime(&on_a) }));
+        assert!(b.block_on(async { stalls_off_creating_runtime(&on_a) }));
+        assert!(multi.block_on(async { stalls_off_creating_runtime(&on_a) }));
+        assert!(stalls_off_creating_runtime(&on_a), "outside any runtime");
+
+        assert!(!a.block_on(async { stalls_off_creating_runtime(&on_multi) }));
+        assert!(!b.block_on(async { stalls_off_creating_runtime(&on_multi) }));
+        assert!(!stalls_off_creating_runtime(&on_multi));
     }
 
     /// A failed query keeps the server's response on the error, next to the
@@ -2160,6 +2218,7 @@ mod tests {
                     worker,
                     pending: VecDeque::new(),
                     handle: tokio::runtime::Handle::current(),
+                    runtime_checked: false,
                 },
                 server_ver: 160000,
                 copy: CopyMode::Idle,
@@ -2253,6 +2312,7 @@ mod tests {
                 worker,
                 pending: VecDeque::new(),
                 handle: tokio::runtime::Handle::current(),
+                runtime_checked: false,
             },
             server_ver: 170000, // `upload_manifest` checks the version before it reaches the guard
             copy: CopyMode::Idle,
@@ -2283,6 +2343,7 @@ mod tests {
                 worker,
                 pending: VecDeque::new(),
                 handle: tokio::runtime::Handle::current(),
+                runtime_checked: false,
             },
             server_ver: 160000,
             copy: CopyMode::Idle,
@@ -2321,6 +2382,7 @@ mod tests {
                 worker,
                 pending: VecDeque::new(),
                 handle: tokio::runtime::Handle::current(),
+                runtime_checked: false,
             },
             server_ver: 160000,
             copy: CopyMode::Replication, // skip the replication-mode gate
@@ -2395,6 +2457,7 @@ mod tests {
                 worker,
                 pending: VecDeque::new(),
                 handle: tokio::runtime::Handle::current(),
+                runtime_checked: false,
             },
             server_ver: 160000,
             copy: CopyMode::Out { rx: None },
@@ -3008,6 +3071,7 @@ mod tests {
                 worker,
                 pending: VecDeque::new(),
                 handle: tokio::runtime::Handle::current(),
+                runtime_checked: false,
             },
             server_ver: 160000,
             copy: CopyMode::Idle,
