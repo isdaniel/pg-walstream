@@ -328,6 +328,30 @@ async fn test_ssl_verify_full_rejects_wrong_hostname() {
     println!("sslmode=verify-full with hostname mismatch correctly rejected: {err}");
 }
 
+/// `hostaddr` is where to connect and `host` is who to trust, as in libpq: the certificate
+/// (`DNS:localhost` only) is checked against `host=localhost`, not against the `127.0.0.1` the
+/// connection actually goes to.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires live PostgreSQL with SSL enabled"]
+async fn test_ssl_verify_full_checks_host_not_hostaddr() {
+    let slot = "it_ssl_hostaddr";
+    drop_slot(slot);
+
+    let ca = ca_cert_path();
+    let conn_str = append_params(
+        &ssl_conn_string_with_host("localhost", "verify-full", Some(&ca)),
+        &[("hostaddr", "127.0.0.1")],
+    );
+
+    let stream = LogicalReplicationStream::new(&conn_str, ssl_test_config(slot)).await;
+    assert!(
+        stream.is_ok(),
+        "verify-full against host=localhost hostaddr=127.0.0.1 should check the certificate for \
+         `localhost`: {:?}",
+        stream.err()
+    );
+}
+
 // ─── End-to-End Streaming ───────────────────────────────────────────────────
 
 /// End-to-end test: verify that WAL events flow correctly over a fully-verified

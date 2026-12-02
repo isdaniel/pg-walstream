@@ -229,17 +229,20 @@ pub(super) async fn connect(
         .map_err(|_| {
             ReplicationError::transient_connection(format!(
                 "Connection to {}:{} timed out after {}s before the startup handshake completed",
-                info.host, info.port, info.connect_timeout
+                info.address(),
+                info.port,
+                info.connect_timeout
             ))
         })?
 }
 
 async fn connect_inner(info: &ConnInfo) -> Result<(Transport, i32, BytesMut), ReplicationError> {
-    if info.host.starts_with('/') {
+    // A `hostaddr` forces TCP, as in libpq, even when `host` is a socket directory.
+    if info.hostaddr.is_none() && info.host.starts_with('/') {
         return connect_unix(info).await;
     }
 
-    let addr = format!("{}:{}", info.host, info.port);
+    let addr = format!("{}:{}", info.address(), info.port);
 
     // Whatever is wrong locally with the TLS setup (an unusable client identity, unreadable
     // root certificates) is a configuration error, settled before a socket is opened: the
@@ -438,7 +441,7 @@ async fn negotiate_tls(
                 );
                 // The TCP connection is consumed by the failed handshake attempt.
                 // Open a new one for the standard SSLRequest fallback.
-                let addr = format!("{}:{}", info.host, info.port);
+                let addr = format!("{}:{}", info.address(), info.port);
                 let tcp = tcp_connect(&addr, info).await?;
                 return negotiate_tls_standard(tcp, info, tls).await;
             }
@@ -466,7 +469,7 @@ async fn negotiate_tls_standard(
             // Server supports SSL — do the handshake
             tls_handshake(
                 tcp,
-                &info.host,
+                info.tls_name(),
                 TlsConnector::from(tls),
                 "TLS",
                 "TLS connection established",
@@ -510,7 +513,7 @@ async fn negotiate_tls_direct(
 
     tls_handshake(
         tcp,
-        &info.host,
+        info.tls_name(),
         TlsConnector::from(Arc::new(tls_config)),
         "Direct TLS",
         "Direct TLS connection established (ALPN postgresql)",
@@ -1370,6 +1373,7 @@ mod tests {
     fn test_conninfo(sslmode: SslMode, sslrootcert: Option<String>) -> ConnInfo {
         ConnInfo {
             host: "localhost".to_string(),
+            hostaddr: None,
             port: 5432,
             user: "test".to_string(),
             password: None,

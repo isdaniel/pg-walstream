@@ -597,23 +597,53 @@ mod loom_tests {
 
     /// Whatever the consumer wrote before reporting an LSN is visible to a
     /// reader that observes it: the `Release` stores and `Acquire` loads.
+    ///
+    /// The reader is a spawned thread, not the model's main thread. With the reader on the main
+    /// thread, loom passed after `Release` -> `Relaxed` on either CAS and after `Acquire` ->
+    /// `Relaxed` on `get_applied_lsn`; these two tests fail on each of those.
     #[test]
-    fn an_observed_lsn_publishes_what_was_written_before_it() {
+    fn an_observed_applied_lsn_publishes_what_was_written_before_it() {
         loom::model(|| {
             let fb = Arc::new(SharedLsnFeedback::new());
             let data = Arc::new(AtomicUsize::new(0));
             let (writer, written) = (Arc::clone(&fb), Arc::clone(&data));
-            let t = thread::spawn(move || {
+            let w = thread::spawn(move || {
                 written.store(1, core::sync::atomic::Ordering::Relaxed);
                 writer.update_applied_lsn(10);
             });
-            if fb.get_applied_lsn() == 10 {
-                assert_eq!(data.load(core::sync::atomic::Ordering::Relaxed), 1);
-            }
-            if fb.get_flushed_lsn() == 10 {
-                assert_eq!(data.load(core::sync::atomic::Ordering::Relaxed), 1);
-            }
-            t.join().unwrap();
+            let (reader, seen) = (Arc::clone(&fb), Arc::clone(&data));
+            let r = thread::spawn(move || {
+                if reader.get_applied_lsn() == 10 {
+                    assert_eq!(seen.load(core::sync::atomic::Ordering::Relaxed), 1);
+                }
+                if reader.get_flushed_lsn() == 10 {
+                    assert_eq!(seen.load(core::sync::atomic::Ordering::Relaxed), 1);
+                }
+            });
+            w.join().unwrap();
+            r.join().unwrap();
+        });
+    }
+
+    /// The same for `update_flushed_lsn`, whose own `Release` CAS the applied path does not use.
+    #[test]
+    fn an_observed_flushed_lsn_publishes_what_was_written_before_it() {
+        loom::model(|| {
+            let fb = Arc::new(SharedLsnFeedback::new());
+            let data = Arc::new(AtomicUsize::new(0));
+            let (writer, written) = (Arc::clone(&fb), Arc::clone(&data));
+            let w = thread::spawn(move || {
+                written.store(1, core::sync::atomic::Ordering::Relaxed);
+                writer.update_flushed_lsn(10);
+            });
+            let (reader, seen) = (Arc::clone(&fb), Arc::clone(&data));
+            let r = thread::spawn(move || {
+                if reader.get_flushed_lsn() == 10 {
+                    assert_eq!(seen.load(core::sync::atomic::Ordering::Relaxed), 1);
+                }
+            });
+            w.join().unwrap();
+            r.join().unwrap();
         });
     }
 }

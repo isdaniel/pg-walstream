@@ -1022,7 +1022,8 @@ impl LogicalReplicationStream {
     /// On the native backend the connection's socket stays registered with the runtime that
     /// calls this, so read the stream on that runtime. On a current-thread runtime it must also
     /// be running: a stream created inside `rt.block_on(..)` and read from another runtime while
-    /// `rt` is idle makes no progress. [`with_dedicated_io_thread`](ReplicationStreamConfig::with_dedicated_io_thread)
+    /// `rt` is idle makes no progress, and the first such read logs a warning.
+    /// [`with_dedicated_io_thread`](ReplicationStreamConfig::with_dedicated_io_thread)
     /// lifts that restriction.
     ///
     /// # Errors
