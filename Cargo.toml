@@ -32,12 +32,12 @@ pg-walstream-macros = { path = "macros", version = "=0.11.0" }
 [dependencies]
 tokio = { version = "1.54.1", features = ["io-util", "net", "time", "macros", "rt", "rt-multi-thread"], optional = true }
 tokio-util = { version = "0.7.20", optional = true }
-serde = { version = "1.0.229", default-features = false, features = ["derive", "rc", "alloc"] }
+serde = { version = "1.0.230", default-features = false, features = ["derive", "rc", "alloc"] }
 chrono = { version = "0.4.45", default-features = false, features = ["serde", "alloc"] }
 bytes = { version = "1.12.2", default-features = false, features = ["serde"] }
 tracing = { version = "0.1.44", default-features = false }
 futures-core = { version = "0.3.34", default-features = false }
-memchr = { version = "2.8.3", default-features = false }
+memchr = { version = "2.8.4", default-features = false }
 smallvec = { version = "1.16.6", features = ["serde"] }
 sqlstate = "0.2"
 pg-walstream-macros = { workspace = true, optional = true }
@@ -47,9 +47,9 @@ pq-sys = { version = "0.7.10", optional = true }
 
 # rustls-tls
 tokio-rustls = { version = "0.26.6", optional = true }
-rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12"], optional = true }
+rustls = { version = "0.23.48", default-features = false, features = ["std", "tls12"], optional = true }
 webpki-roots = { version = "1.0.12", optional = true }
-postgres-protocol = { version = "0.6.12", optional = true }
+postgres-protocol = { version = "0.6.13", optional = true }
 aws-lc-rs = { version = "1.19.0", optional = true }
 socket2 = { version = "0.6.5", features = ["all"], optional = true }
 
@@ -91,7 +91,7 @@ criterion = { package = "codspeed-criterion-compat", version = "5.0.3", features
 futures = "0.3.34"
 serde_bytes = "0.11.19"
 proptest = "1.12"
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 # Binary serde formats `ChangeEvent` must round-trip through (the tests in src/types.rs and
 # integration-tests/binary_serde.rs).
 # bincode is pinned: 2.0.1 is the newest release that compiles. 3.0.0 is a `compile_error!`
