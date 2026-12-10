@@ -70,6 +70,7 @@ src/
     └── native/      # Pure-Rust rustls-tls backend (default); a `/dir` host is a Unix-domain socket (`Transport::Unix`, no TLS, as libpq)
         ├── error.rs     # ErrorResponse parsing: `error_frame` (whole frame), `parse_error_fields` (payload)
         ├── wire.rs      # Frame builders + `#[cfg(test)] testing` (frames shared by native tests)
+        ├── cancel.rs    # `CancelHandle`: CancelRequest built from `BackendKeyData`, over TLS whenever the connection used it (libpq.rs uses libpq 17's `PQcancelCreate` found by `dlsym`, else `PQcancel` on unencrypted connections only), sent by aligned and snapshot setup guards when a slot creation is dropped
         └── copy_out.rs  # CopyOut state machine (separate from copy.rs)
 
 macros/              # pg-walstream-macros proc-macro crate (opt-in `derive` feature)

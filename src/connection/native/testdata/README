@@ -1,3 +1,4 @@
-Throwaway fixtures for the client-certificate tests in startup.rs. They protect nothing:
+Throwaway fixtures for the client-certificate and TLS tests in startup.rs. They protect nothing:
 the keys were generated for these tests, are valid for 100 years, and are not trusted by any server.
 `client_ec_encrypted.key` is `client_ec_sec1.key` under the password `pgws-fixture`.
+`server_ec.crt` is self-signed for `localhost` and `127.0.0.1`, with the key `server_ec_pkcs8.key`.

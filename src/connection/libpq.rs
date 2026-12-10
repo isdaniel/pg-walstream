@@ -38,7 +38,7 @@ use sqlstate::SqlState;
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::future::Future;
-use std::os::raw::{c_char, c_void};
+use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::io::{BorrowedFd, OwnedFd, RawFd};
 use std::time::Duration;
 use std::{ptr, slice};
@@ -1805,6 +1805,33 @@ impl PgReplicationConnection {
         unsafe { PQserverVersion(self.conn) }
     }
 
+    /// A handle that asks the server to cancel this connection's running command, usable after the connection is gone.
+    ///
+    /// `None` when the connection has no socket, or when it is encrypted and libpq is older than 17, whose only cancel would send the key in plaintext.
+    pub(crate) fn cancel_handle(&self) -> Option<CancelHandle> {
+        self.cancel_handle_with(EncryptedCancelApi::get())
+    }
+
+    /// [`cancel_handle`](Self::cancel_handle) through `api`, or as a libpq older than 17 when it is `None`.
+    fn cancel_handle_with(&self, api: Option<&'static EncryptedCancelApi>) -> Option<CancelHandle> {
+        // SAFETY: `self.conn` is a live `PGconn` or null, which every function below accepts.
+        unsafe {
+            if PQsocket(self.conn) < 0 {
+                return None;
+            }
+            if let Some(api) = api {
+                return ptr::NonNull::new((api.create)(self.conn))
+                    .map(|cancel| CancelHandle(CancelRoute::Encrypted(cancel, api)));
+            }
+            if PQsslInUse(self.conn) != 0 || PQgssEncInUse(self.conn) != 0 {
+                warn!("libpq before 17 cannot encrypt a cancel request, so this encrypted connection gets none");
+                return None;
+            }
+            ptr::NonNull::new(PQgetCancel(self.conn))
+                .map(|cancel| CancelHandle(CancelRoute::Plain(cancel)))
+        }
+    }
+
     /// Start physical replication
     pub fn start_physical_replication(
         &mut self,
@@ -1992,6 +2019,127 @@ impl Drop for PgReplicationConnection {
 // Make the connection Send by ensuring exclusive access
 // # Safety: `PgReplicationConnection` wraps `*mut PGconn` which is neither `Send` nor `Sync` by default because of the raw pointer.  We implement `Send` manually because the connection can safely be moved to another thread.  All access goes through `&mut self`, so only one task ever touches the libpq handle at a time.
 unsafe impl Send for PgReplicationConnection {}
+
+/// libpq 17's cancel API, which encrypts a cancel request as its connection was encrypted.
+///
+/// Found among the loaded symbols at run time, so the crate still links against an older libpq.
+struct EncryptedCancelApi {
+    /// Allocates a cancel connection that copies the key, options and server address it needs, so it outlives the `PGconn`.
+    create: unsafe extern "C" fn(*mut PGconn) -> *mut PGcancelConn,
+    blocking: unsafe extern "C" fn(*mut PGcancelConn) -> c_int,
+    /// The message stays owned by the cancel connection and valid until the next call on it.
+    error_message: unsafe extern "C" fn(*const PGcancelConn) -> *mut c_char,
+    /// Frees what `create` allocated.
+    finish: unsafe extern "C" fn(*mut PGcancelConn),
+}
+
+impl EncryptedCancelApi {
+    /// The API of the libpq this process loaded, `None` before libpq 17.
+    fn get() -> Option<&'static Self> {
+        static API: std::sync::LazyLock<Option<EncryptedCancelApi>> =
+            std::sync::LazyLock::new(|| {
+                let create = loaded_symbol(c"PQcancelCreate")?;
+                let blocking = loaded_symbol(c"PQcancelBlocking")?;
+                let error_message = loaded_symbol(c"PQcancelErrorMessage")?;
+                let finish = loaded_symbol(c"PQcancelFinish")?;
+                // SAFETY: each symbol is the libpq function of the field's signature, as pq-sys binds it.
+                unsafe {
+                    Some(EncryptedCancelApi {
+                        create: std::mem::transmute::<
+                            *mut c_void,
+                            unsafe extern "C" fn(*mut PGconn) -> *mut PGcancelConn,
+                        >(create),
+                        blocking: std::mem::transmute::<
+                            *mut c_void,
+                            unsafe extern "C" fn(*mut PGcancelConn) -> c_int,
+                        >(blocking),
+                        error_message: std::mem::transmute::<
+                            *mut c_void,
+                            unsafe extern "C" fn(*const PGcancelConn) -> *mut c_char,
+                        >(error_message),
+                        finish: std::mem::transmute::<
+                            *mut c_void,
+                            unsafe extern "C" fn(*mut PGcancelConn),
+                        >(finish),
+                    })
+                }
+            });
+        API.as_ref()
+    }
+}
+
+/// The address of `name` among the symbols the process has loaded.
+fn loaded_symbol(name: &CStr) -> Option<*mut c_void> {
+    // SAFETY: `name` is NUL-terminated, and `RTLD_DEFAULT` searches every loaded object.
+    let address = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+    (!address.is_null()).then_some(address)
+}
+
+/// A request to cancel one connection's running command, which stays valid after that connection is finished.
+pub(crate) struct CancelHandle(CancelRoute);
+
+/// Each pointer is allocated by libpq for this handle alone and freed only by its drop.
+#[derive(Clone, Copy)]
+enum CancelRoute {
+    /// A libpq 17 cancel connection, encrypted as the connection was.
+    Encrypted(ptr::NonNull<PGcancelConn>, &'static EncryptedCancelApi),
+    /// `PQcancel`, which never encrypts, so only for a connection that was not encrypted.
+    Plain(ptr::NonNull<PGcancel>),
+}
+
+// SAFETY: the handle alone owns its libpq object, which keeps no pointer into its `PGconn`, and libpq lets either be used from any thread.
+unsafe impl Send for CancelHandle {}
+
+impl CancelHandle {
+    /// Ask the server to cancel the backend's current command, blocking until the request is sent.
+    pub(crate) fn cancel(self) -> Result<()> {
+        let reason = match self.0 {
+            CancelRoute::Encrypted(cancel, api) => {
+                // SAFETY: `cancel` came from `PQcancelCreate` and is finished only on drop.
+                if unsafe { (api.blocking)(cancel.as_ptr()) } == 1 {
+                    return Ok(());
+                }
+                // SAFETY: as above. libpq gives a non-null cancel connection a NUL-terminated message it owns until the next call on it, and the message is copied before any.
+                unsafe { CStr::from_ptr((api.error_message)(cancel.as_ptr())) }
+                    .to_string_lossy()
+                    .into_owned()
+            }
+            CancelRoute::Plain(cancel) => {
+                let mut message = [0u8; 256];
+                let capacity = c_int::try_from(message.len()).unwrap_or(c_int::MAX);
+                // SAFETY: `cancel` came from `PQgetCancel` and is freed only on drop, and `message` is writable for the `capacity` bytes libpq may fill.
+                let sent = unsafe {
+                    PQcancel(
+                        cancel.as_ptr(),
+                        message.as_mut_ptr().cast::<c_char>(),
+                        capacity,
+                    )
+                };
+                if sent == 1 {
+                    return Ok(());
+                }
+                CStr::from_bytes_until_nul(&message)
+                    .map_or_else(|_| "no message".into(), CStr::to_string_lossy)
+                    .into_owned()
+            }
+        };
+        Err(ReplicationError::transient_connection(format!(
+            "Cancel request failed: {}",
+            reason.trim_end()
+        )))
+    }
+}
+
+impl Drop for CancelHandle {
+    fn drop(&mut self) {
+        match self.0 {
+            // SAFETY: `cancel` came from `PQcancelCreate`, and this is the only place it is finished.
+            CancelRoute::Encrypted(cancel, api) => unsafe { (api.finish)(cancel.as_ptr()) },
+            // SAFETY: `cancel` came from `PQgetCancel`, and this is the only place it is freed.
+            CancelRoute::Plain(cancel) => unsafe { PQfreeCancel(cancel.as_ptr()) },
+        }
+    }
+}
 
 /// Register a private `dup` of `fd` with the tokio reactor.
 ///
@@ -3514,10 +3662,12 @@ mod tests {
     type Script =
         std::sync::Arc<dyn Fn(&str, &mut std::net::TcpStream) -> std::io::Result<()> + Send + Sync>;
 
-    /// A PostgreSQL stand-in on plain threads, so it outlives any runtime a test builds. It counts startup packets, answers each with its greeting and, once a login is accepted, answers every query through its script. Dropping it stops the listener and waits for the sessions, which end when their clients hang up.
+    /// A PostgreSQL stand-in on plain threads, so it outlives any runtime a test builds. It counts startup packets and CancelRequests, answers each startup with its greeting and, once a login is accepted, answers every query through its script. Dropping it stops the listener and waits for the sessions, which end when their clients hang up.
     struct StandIn {
         port: u16,
         startups: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// Final once the stand-in is dropped, which joins every session.
+        cancels: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
         listener: Option<std::thread::JoinHandle<()>>,
     }
@@ -3543,18 +3693,27 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let startups = Arc::new(AtomicUsize::new(0));
+            let cancels = Arc::new(AtomicUsize::new(0));
             let stopping = Arc::new(AtomicBool::new(false));
-            let (counter, stop) = (Arc::clone(&startups), Arc::clone(&stopping));
+            let (counter, cancelled, stop) = (
+                Arc::clone(&startups),
+                Arc::clone(&cancels),
+                Arc::clone(&stopping),
+            );
             let listener = std::thread::spawn(move || {
                 let mut sessions = Vec::new();
                 for stream in listener.incoming() {
-                    let (stream, counter, script) =
-                        (stream.unwrap(), Arc::clone(&counter), Arc::clone(&script));
+                    let (stream, counter, cancelled, script) = (
+                        stream.unwrap(),
+                        Arc::clone(&counter),
+                        Arc::clone(&cancelled),
+                        Arc::clone(&script),
+                    );
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
                     sessions.push(std::thread::spawn(move || {
-                        let _ = Self::serve(stream, greeting, &script, &counter);
+                        let _ = Self::serve(stream, greeting, &script, &counter, &cancelled);
                     }));
                 }
                 // A session ends when its client hangs up, so the test must drop its connections first.
@@ -3565,6 +3724,7 @@ mod tests {
             Self {
                 port,
                 startups,
+                cancels,
                 stopping,
                 listener: Some(listener),
             }
@@ -3602,6 +3762,7 @@ mod tests {
             greeting: Greeting,
             script: &Script,
             startups: &std::sync::atomic::AtomicUsize,
+            cancels: &std::sync::atomic::AtomicUsize,
         ) -> std::io::Result<()> {
             use std::io::{Read, Write};
 
@@ -3612,7 +3773,11 @@ mod tests {
                 sock.read_exact(&mut body)?;
                 Ok(body)
             };
-            read_frame(&mut sock)?;
+            // A server reads a CancelRequest and hangs up, since nothing else travels on its connection.
+            if read_frame(&mut sock)?.starts_with(&80877102u32.to_be_bytes()) {
+                cancels.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(());
+            }
             startups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let standby = match greeting {
                 Greeting::Reject(sqlstate, text) => {
@@ -3668,6 +3833,63 @@ mod tests {
             "host={hosts} port={} dbname=async user=async sslmode=disable gssencmode=disable connect_timeout=5 {extra}",
             ports.join(",")
         )
+    }
+
+    /// The cancel routes this libpq offers: libpq 17's when it is loaded, and always the one older libpq has.
+    fn cancel_routes() -> Vec<Option<&'static EncryptedCancelApi>> {
+        EncryptedCancelApi::get()
+            .into_iter()
+            .map(Some)
+            .chain([None])
+            .collect()
+    }
+
+    /// A cancel reaches the server the connection was made to, on every route.
+    #[test]
+    fn a_cancel_reaches_the_server_on_every_route() {
+        for api in cancel_routes() {
+            let server = StandIn::new(Greeting::Accept { standby: false });
+            let cancels = std::sync::Arc::clone(&server.cancels);
+            let conn = block_on(PgReplicationConnection::connect_async(&stand_in_conninfo(
+                &[&server],
+                "",
+            )))
+            .unwrap();
+            let cancel = conn.cancel_handle_with(api).expect("a cancel handle");
+            cancel.cancel().unwrap();
+            drop(conn);
+            drop(server);
+            let encrypted_route = api.is_some();
+            assert_eq!(
+                cancels.load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "{encrypted_route}"
+            );
+        }
+    }
+
+    /// A cancel sent after the server went away fails, and the error carries the reason the route's libpq API gave.
+    #[test]
+    fn a_cancel_to_a_server_that_went_away_reports_libpqs_reason() {
+        for api in cancel_routes() {
+            let server = StandIn::new(Greeting::Accept { standby: false });
+            let conn = block_on(PgReplicationConnection::connect_async(&stand_in_conninfo(
+                &[&server],
+                "",
+            )))
+            .unwrap();
+            let cancel = conn.cancel_handle_with(api).expect("a cancel handle");
+            drop(conn);
+            drop(server);
+
+            let reason = if api.is_some() {
+                "Cancel request failed: connection to server at \"127.0.0.1\""
+            } else {
+                "Cancel request failed: PQcancel() -- connect() failed"
+            };
+            let err = cancel.cancel().unwrap_err().to_string();
+            assert!(err.contains(reason), "{err}");
+        }
     }
 
     /// A server that cannot accept connections yet is passed over for the next host, in whatever language it words the error, and `connect_async` words the failure as `PQconnectdb` does.

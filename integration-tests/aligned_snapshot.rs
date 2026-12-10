@@ -899,8 +899,8 @@ fn xid(conn: &mut PgReplicationConnection) -> i64 {
     count(&exec(conn, "SELECT txid_current() % 4294967296"))
 }
 
-/// Whether a walsender waits for transaction `xid` to end, which is how slot creation waits.
-fn walsender_waits_for(conn: &mut PgReplicationConnection, xid: i64) -> bool {
+/// How many walsenders wait for transaction `xid` to end, which is how slot creation waits.
+fn walsenders_waiting_for(conn: &mut PgReplicationConnection, xid: i64) -> i64 {
     count(&exec(
         conn,
         &format!(
@@ -908,7 +908,23 @@ fn walsender_waits_for(conn: &mut PgReplicationConnection, xid: i64) -> bool {
              WHERE a.backend_type = 'walsender' AND l.locktype = 'transactionid' \
              AND NOT l.granted AND l.transactionid::text = '{xid}'"
         ),
-    )) > 0
+    ))
+}
+
+fn walsender_waits_for(conn: &mut PgReplicationConnection, xid: i64) -> bool {
+    walsenders_waiting_for(conn, xid) > 0
+}
+
+/// The names of the aligned side slots, in name order.
+fn aligned_slots(conn: &mut PgReplicationConnection) -> Vec<String> {
+    let result = exec(
+        conn,
+        "SELECT slot_name FROM pg_replication_slots \
+         WHERE slot_name LIKE 'pg_walstream_aligned_%' ORDER BY slot_name",
+    );
+    (0..result.ntuples())
+        .filter_map(|row| result.get_value(row, 0))
+        .collect()
 }
 
 async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
@@ -1034,11 +1050,11 @@ async fn streamed_and_prepared_transactions_straddling_c_merge_at_their_commit()
     .expect("test timed out");
 }
 
-/// A dropped capture's walsender keeps waiting on the server, and it and its
-/// slot go once the transaction it waits for ends.
+/// A dropped capture cancels its own walsender while the transaction it waits
+/// for is still open, and leaves another capture's walsender waiting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a live PostgreSQL with wal_level = logical"]
-async fn a_dropped_capture_leaves_no_walsender_or_slot_once_the_blocker_ends() {
+async fn a_dropped_capture_cancels_only_its_own_walsender() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let mut admin = regular_conn();
         for sql in [
@@ -1054,35 +1070,54 @@ async fn a_dropped_capture_leaves_no_walsender_or_slot_once_the_blocker_ends() {
         let blocking = xid(&mut blocker);
 
         let conninfo = replication_conn_string();
-        let mut capture = Box::pin(AlignedSnapshot::capture(
-            &conninfo,
-            &["aligned_dropped_pub"],
-            &[("public", "aligned_dropped")],
-        ));
+        let start = || {
+            Box::pin(AlignedSnapshot::capture(
+                &conninfo,
+                &["aligned_dropped_pub"],
+                &[("public", "aligned_dropped")],
+            ))
+        };
+        let mut dropped = start();
         tokio::select! {
-            _ = &mut capture => panic!("the capture did not wait for the open transaction"),
+            _ = &mut dropped => panic!("the capture did not wait for the open transaction"),
             () = eventually("slot creation waits for the blocker", || {
                 walsender_waits_for(&mut admin, blocking)
             }) => {}
         }
-        drop(capture);
-        let walsender = count(&exec(
+        let dropped_slot = aligned_slots(&mut admin).pop().expect("the dropped capture's slot");
+        let dropped_walsender = count(&exec(
             &mut admin,
-            "SELECT active_pid FROM pg_replication_slots WHERE slot_name LIKE 'pg_walstream_aligned_%'",
+            &format!("SELECT active_pid FROM pg_replication_slots WHERE slot_name = '{dropped_slot}'"),
         ));
+        let mut kept = start();
+        tokio::select! {
+            _ = &mut kept => panic!("the capture did not wait for the open transaction"),
+            () = eventually("both slot creations wait for the blocker", || {
+                walsenders_waiting_for(&mut admin, blocking) == 2
+            }) => {}
+        }
 
-        exec(&mut blocker, "COMMIT");
-        eventually("the abandoned setup releases its walsender and slot", || {
+        drop(dropped);
+        eventually("the dropped capture's walsender and slot go", || {
             count(&exec(
                 &mut admin,
                 &format!(
-                    "SELECT (SELECT count(*) FROM pg_stat_activity WHERE pid = {walsender}) + \
-                     (SELECT count(*) FROM pg_replication_slots \
-                      WHERE slot_name LIKE 'pg_walstream_aligned_%')"
+                    "SELECT (SELECT count(*) FROM pg_stat_activity WHERE pid = {dropped_walsender}) + \
+                     (SELECT count(*) FROM pg_replication_slots WHERE slot_name = '{dropped_slot}')"
                 ),
             )) == 0
         })
         .await;
+        assert_eq!(walsenders_waiting_for(&mut admin, blocking), 1);
+        assert_eq!(aligned_slots(&mut admin).len(), 1);
+
+        drop(kept);
+        eventually("the other capture's walsender and slot go too", || {
+            walsenders_waiting_for(&mut admin, blocking) == 0
+                && aligned_slots(&mut admin).is_empty()
+        })
+        .await;
+        exec(&mut blocker, "COMMIT");
     })
     .await
     .expect("test timed out");

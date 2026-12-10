@@ -5,7 +5,7 @@ use super::plan::{self, SnapshotTable};
 use super::resolve_tables;
 use super::rows::SnapshotRow;
 use super::table_copy::TableCopy;
-use crate::connection::PgReplicationConnection;
+use crate::connection::{CancelHandle, PgReplicationConnection};
 use crate::error::{ReplicationError, Result};
 use crate::prelude::*;
 use crate::sql_builder::quote_qualified;
@@ -108,16 +108,15 @@ use tokio_util::sync::CancellationToken;
 /// # Cancellation
 ///
 /// Dropping the future that [`capture`](Self::capture) returns closes its
-/// connections, but a slot creation already sent keeps its walsender waiting
-/// on the server until that wait ends. Captures abandoned behind a long
-/// transaction can therefore exhaust `max_wal_senders` and block the running
-/// stream's own reconnect. [`with_cancellation`](Self::with_cancellation)
-/// covers only the copy loop.
+/// connections and, while the slot creation waits on the server, sends that
+/// walsender a cancel request from a background thread. The libpq backend
+/// sends none for a TLS or GSS-encrypted connection when libpq is older than
+/// 17, whose only cancel would carry the key in plaintext, so that walsender
+/// waits until the blocking transaction ends and holds a `max_wal_senders` entry
+/// meanwhile. [`with_cancellation`](Self::with_cancellation) covers only the copy loop.
 ///
 /// `capture` has no deadline of its own, and a prepared transaction left open
-/// blocks the slot creation like any other. To end the wait, end the blocker or
-/// cancel the walsender from a second connection, for example with
-/// `SELECT pg_cancel_backend(active_pid) FROM pg_replication_slots WHERE slot_name LIKE 'pg_walstream_aligned_%'`.
+/// blocks the slot creation like any other, so bound it by dropping the future.
 ///
 /// [`next_row`](Self::next_row) is not cancel-safe where a table's `COPY`
 /// starts. Do not race it in a `select!` that can drop it, because a dropped
@@ -277,6 +276,7 @@ async fn capture_tables(
     if let Some(expected) = expected {
         expected.ensure_same_server(&ServerIdentity::identify(&mut side).await?)?;
     }
+    let pending = PendingCreation(side.cancel_handle());
     let created = side
         .create_replication_slot_with_options_async(
             &side_slot_name(),
@@ -288,7 +288,9 @@ async fn capture_tables(
                 ..Default::default()
             },
         )
-        .await?;
+        .await;
+    pending.settle();
+    let created = created?;
     let exported = created.get_value(0, 2);
     let (consistent_point, snapshot_name) =
         slot_creation_result(created.get_value(0, 1).as_deref(), exported.as_deref())?;
@@ -308,6 +310,35 @@ async fn capture_tables(
     let tables = select_tables(published, requested, publications)?;
     pin_tables(&mut reader, &tables).await?;
     Ok((reader, tables, consistent_point))
+}
+
+/// Cancels the side slot's creation when dropped before [`settle`](Self::settle), since a closed connection does not end the walsender's wait for open transactions.
+struct PendingCreation(Option<CancelHandle>);
+
+impl PendingCreation {
+    fn settle(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PendingCreation {
+    fn drop(&mut self) {
+        let Some(cancel) = self.0.take() else {
+            return;
+        };
+        let sent = std::thread::Builder::new()
+            .name("pg-walstream-aligned-cancel".to_string())
+            .spawn(move || {
+                if let Err(error) = cancel.cancel() {
+                    tracing::warn!("Could not cancel an abandoned aligned slot creation: {error}");
+                }
+            });
+        if let Err(error) = sent {
+            tracing::warn!(
+                "Could not start cancelling an abandoned aligned slot creation: {error}"
+            );
+        }
+    }
 }
 
 /// Lock the requested tables, then fail if one changed since the snapshot.
