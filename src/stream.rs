@@ -2492,6 +2492,12 @@ impl LogicalReplicationStream {
         self.retry_handler.connection_string()
     }
 
+    /// A handle that cancels the command this stream's connection is running, usable after the stream is dropped.
+    #[inline]
+    pub(crate) fn cancel_handle(&self) -> Option<crate::connection::CancelHandle> {
+        self.connection.cancel_handle()
+    }
+
     /// The stream's configuration.
     #[inline]
     pub(crate) fn config(&self) -> &ReplicationStreamConfig {

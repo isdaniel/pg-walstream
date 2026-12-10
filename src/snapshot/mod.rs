@@ -76,7 +76,7 @@ mod plan;
 mod rows;
 mod table_copy;
 
-use crate::connection::PgReplicationConnection;
+use crate::connection::{CancelHandle, PgReplicationConnection};
 use crate::error::{ReplicationError, Result};
 use crate::prelude::*;
 use crate::sql_builder::quote_literal;
@@ -303,9 +303,11 @@ impl LogicalReplicationStream {
     /// enclosing timeout or cancellation takes effect while they wait.
     ///
     /// A cancelled setup does not leave its slot behind. A slot that was absent
-    /// before `CREATE_REPLICATION_SLOT` and whose creation was cancelled is
-    /// dropped from a background thread over a fresh connection, once the
-    /// cancelled connection's walsender lets go of it.
+    /// before `CREATE_REPLICATION_SLOT` and whose creation was cancelled gets a
+    /// cancel request for its walsender, then is dropped from a background
+    /// thread over a fresh connection. The libpq backend sends no cancel request
+    /// for a TLS or GSS-encrypted connection when libpq is older than 17, so
+    /// there the drop waits until the blocking transaction ends.
     ///
     /// No control-plane round-trip has a statement deadline on either backend,
     /// and the `DROP_REPLICATION_SLOT` this module's `Drop` impls run to clean up
@@ -434,10 +436,19 @@ impl Drop for SetupGuard {
         // The slot may exist with its reply unread, and the cancelled connection refuses further commands.
         let conninfo = stream.conninfo().to_string();
         let slot = stream.config().slot_name.clone();
+        // A closed connection does not end the walsender's wait for open transactions.
+        let cancel = stream.cancel_handle();
         drop(stream);
         let cleanup = std::thread::Builder::new()
             .name("pg-walstream-slot-cleanup".to_string())
-            .spawn(move || drop_abandoned_slot(&conninfo, &slot));
+            .spawn(move || {
+                if let Some(Err(error)) = cancel.map(CancelHandle::cancel) {
+                    tracing::warn!(
+                        "Could not cancel the slot creation of a cancelled snapshot: {error}"
+                    );
+                }
+                drop_abandoned_slot(&conninfo, &slot);
+            });
         if let Err(e) = cleanup {
             tracing::warn!("Could not start the cleanup of a cancelled snapshot slot: {e}");
         }

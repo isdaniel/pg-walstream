@@ -578,6 +578,7 @@ dependencies = [
  "bytes",
  "chrono",
  "futures-core",
+ "libc",
  "memchr",
  "pg-walstream-macros",
  "postgres-protocol",

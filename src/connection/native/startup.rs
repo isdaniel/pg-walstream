@@ -7,6 +7,7 @@
 //! 4. Authentication delegation to `auth.rs`
 //! 5. Backend parameter processing until ReadyForQuery
 
+use super::cancel::CancelHandle;
 use super::conninfo::{ConnInfo, ReplicationMode, SslMode, SslNegotiation, SSLROOTCERT_SYSTEM};
 use super::error::error_frame;
 use super::wire;
@@ -199,10 +200,18 @@ impl AsyncWrite for Transport {
     }
 }
 
+/// A connection past `ReadyForQuery`.
+pub(super) struct Established {
+    pub(super) transport: Transport,
+    pub(super) server_version: i32,
+    pub(super) read_buf: BytesMut,
+    pub(super) cancel: Option<CancelHandle>,
+}
+
 /// Establish a TCP connection, optionally upgrade to TLS, and perform the
 /// PostgreSQL startup + authentication handshake.
 ///
-/// Returns the established transport and server version.
+/// Returns the established transport, server version and cancel handle.
 ///
 /// `connect_timeout` bounds the **whole** establishment, not just the TCP handshake.
 /// libpq documents it as "Maximum time to wait while connecting" — i.e. through
@@ -216,9 +225,7 @@ impl AsyncWrite for Transport {
 /// [`tcp_connect`] keeps its own inner timeout: it fires first for the common
 /// SYN-timeout case and names the address, which is a better diagnostic than the
 /// generic deadline below. The outer budget covers the phases that have none.
-pub(super) async fn connect(
-    info: &ConnInfo,
-) -> Result<(Transport, i32, BytesMut), ReplicationError> {
+pub(super) async fn connect(info: &ConnInfo) -> Result<Established, ReplicationError> {
     if info.connect_timeout == 0 {
         return connect_inner(info).await;
     }
@@ -236,7 +243,7 @@ pub(super) async fn connect(
         })?
 }
 
-async fn connect_inner(info: &ConnInfo) -> Result<(Transport, i32, BytesMut), ReplicationError> {
+async fn connect_inner(info: &ConnInfo) -> Result<Established, ReplicationError> {
     // A `hostaddr` forces TCP, as in libpq, even when `host` is a socket directory.
     if info.hostaddr.is_none() && info.host.starts_with('/') {
         return connect_unix(info).await;
@@ -255,11 +262,11 @@ async fn connect_inner(info: &ConnInfo) -> Result<(Transport, i32, BytesMut), Re
 
     let tcp = tcp_connect(&addr, info).await?;
 
-    let mut transport = match tls {
+    let transport = match tls {
         None => Transport::Plain(tcp),
         Some(tls) if matches!(info.sslmode, SslMode::Prefer | SslMode::Allow) => {
             // For prefer/allow: attempt TLS, but fall back to a new plaintext.
-            match negotiate_tls(tcp, info, tls).await {
+            match negotiate_tls(tcp, &addr, info, tls).await {
                 Ok(t) => t,
                 Err(e) => {
                     tracing::debug!("TLS negotiation failed, falling back to plain: {e}");
@@ -268,23 +275,40 @@ async fn connect_inner(info: &ConnInfo) -> Result<(Transport, i32, BytesMut), Re
                 }
             }
         }
-        Some(tls) => negotiate_tls(tcp, info, tls).await?,
+        Some(tls) => negotiate_tls(tcp, &addr, info, tls).await?,
     };
 
-    // Perform startup + auth
-    let mut buf = BytesMut::with_capacity(8192);
-    let server_version = startup_and_auth(&mut transport, &mut buf, info).await?;
+    handshake(transport, info).await
+}
 
-    Ok((transport, server_version, buf))
+/// Run the startup and authentication over `transport`.
+async fn handshake(
+    mut transport: Transport,
+    info: &ConnInfo,
+) -> Result<Established, ReplicationError> {
+    let mut read_buf = BytesMut::with_capacity(8192);
+    let (server_version, key_data) = startup_and_auth(&mut transport, &mut read_buf, info).await?;
+    let cancel = key_data.and_then(|key_data| CancelHandle::new(info, &transport, &key_data));
+    Ok(Established {
+        transport,
+        server_version,
+        read_buf,
+        cancel,
+    })
 }
 
 /// A `host` starting with `/` is the directory of a Unix-domain socket, as in libpq:
 /// the server is at `<host>/.s.PGSQL.<port>`. libpq skips TLS on it whatever `sslmode`
 /// says, and TCP keepalive and `tcp_user_timeout` do not apply.
 #[cfg(unix)]
-async fn connect_unix(info: &ConnInfo) -> Result<(Transport, i32, BytesMut), ReplicationError> {
+async fn connect_unix(info: &ConnInfo) -> Result<Established, ReplicationError> {
+    handshake(Transport::Unix(unix_connect(info).await?), info).await
+}
+
+#[cfg(unix)]
+pub(super) async fn unix_connect(info: &ConnInfo) -> Result<UnixStream, ReplicationError> {
     let path = format!("{}/.s.PGSQL.{}", info.host, info.port);
-    let stream = UnixStream::connect(&path).await.map_err(|e| {
+    UnixStream::connect(&path).await.map_err(|e| {
         let message = format!("Failed to connect to Unix socket {path}: {e}");
         // An overlong path or an embedded NUL can never connect, so retrying only delays the error.
         if e.kind() == std::io::ErrorKind::InvalidInput {
@@ -292,16 +316,11 @@ async fn connect_unix(info: &ConnInfo) -> Result<(Transport, i32, BytesMut), Rep
         } else {
             ReplicationError::transient_connection(message)
         }
-    })?;
-
-    let mut transport = Transport::Unix(stream);
-    let mut buf = BytesMut::with_capacity(8192);
-    let server_version = startup_and_auth(&mut transport, &mut buf, info).await?;
-    Ok((transport, server_version, buf))
+    })
 }
 
 #[cfg(not(unix))]
-async fn connect_unix(info: &ConnInfo) -> Result<(Transport, i32, BytesMut), ReplicationError> {
+async fn connect_unix(info: &ConnInfo) -> Result<Established, ReplicationError> {
     Err(ReplicationError::config(format!(
         "host \"{}\" names a Unix-domain socket directory, which this platform does not support",
         info.host
@@ -309,7 +328,10 @@ async fn connect_unix(info: &ConnInfo) -> Result<(Transport, i32, BytesMut), Rep
 }
 
 /// Open a TCP connection with optional timeout, TCP_NODELAY, and keepalive.
-async fn tcp_connect(addr: &str, info: &ConnInfo) -> Result<TcpStream, ReplicationError> {
+pub(super) async fn tcp_connect(
+    addr: &str,
+    info: &ConnInfo,
+) -> Result<TcpStream, ReplicationError> {
     let connect = TcpStream::connect(addr);
     let tcp = if info.connect_timeout > 0 {
         let timeout = Duration::from_secs(info.connect_timeout);
@@ -424,9 +446,10 @@ fn configure_tcp_user_timeout(_tcp: &TcpStream, info: &ConnInfo) {
 /// Supports two modes:
 /// - **Postgres** (default): Send SSLRequest, wait for `'S'`/`'N'`, then handshake.
 /// - **Direct** (PG 17+): Skip SSLRequest, send TLS ClientHello immediately with
-///   ALPN `"postgresql"`. Falls back to standard negotiation on failure.
-async fn negotiate_tls(
+///   ALPN `"postgresql"`. Falls back to standard negotiation on failure, over a fresh connection to `addr`.
+pub(super) async fn negotiate_tls(
     tcp: TcpStream,
+    addr: &str,
     info: &ConnInfo,
     tls: Arc<rustls::ClientConfig>,
 ) -> Result<Transport, ReplicationError> {
@@ -441,8 +464,7 @@ async fn negotiate_tls(
                 );
                 // The TCP connection is consumed by the failed handshake attempt.
                 // Open a new one for the standard SSLRequest fallback.
-                let addr = format!("{}:{}", info.address(), info.port);
-                let tcp = tcp_connect(&addr, info).await?;
+                let tcp = tcp_connect(addr, info).await?;
                 return negotiate_tls_standard(tcp, info, tls).await;
             }
         }
@@ -558,7 +580,7 @@ fn log_negotiated_suite(tls_stream: &tokio_rustls::client::TlsStream<TcpStream>)
 }
 
 /// Build a rustls `ClientConfig` based on the sslmode.
-fn build_tls_config(info: &ConnInfo) -> Result<rustls::ClientConfig, ReplicationError> {
+pub(super) fn build_tls_config(info: &ConnInfo) -> Result<rustls::ClientConfig, ReplicationError> {
     let provider = crypto_provider();
 
     match info.sslmode {
@@ -907,12 +929,12 @@ fn build_startup(info: &ConnInfo) -> Result<BytesMut, ReplicationError> {
 
 /// Send the StartupMessage and handle authentication + parameter negotiation.
 ///
-/// Returns the server version number (e.g. 160001 for 16.1).
+/// Returns the server version number (e.g. 160001 for 16.1) and the `BackendKeyData` payload.
 async fn startup_and_auth(
     transport: &mut Transport,
     buf: &mut BytesMut,
     info: &ConnInfo,
-) -> Result<i32, ReplicationError> {
+) -> Result<(i32, Option<Vec<u8>>), ReplicationError> {
     let startup_msg = build_startup(info)?;
     wire::write_all(transport, &startup_msg).await?;
     wire::flush(transport).await?;
@@ -930,6 +952,7 @@ async fn startup_and_auth(
 
     // Process post-auth messages: ParameterStatus, BackendKeyData, ReadyForQuery
     let mut server_version = 0i32;
+    let mut key_data = None;
 
     loop {
         let msg = wire::read_message(transport, buf).await?;
@@ -950,8 +973,8 @@ async fn startup_and_auth(
                 }
             }
             b'K' => {
-                // BackendKeyData: pid(4) + secret_key(4)
                 tracing::debug!("Received BackendKeyData");
+                key_data = Some(msg[5..].to_vec());
             }
             b'Z' => {
                 // ReadyForQuery — startup complete
@@ -981,7 +1004,7 @@ async fn startup_and_auth(
         )));
     }
 
-    Ok(server_version)
+    Ok((server_version, key_data))
 }
 
 /// Leading ASCII-digit run of `s`, or 0. Pre-release servers report
@@ -1562,14 +1585,256 @@ mod tests {
         info.host = dir.to_str().unwrap().to_string();
         info.port = 6543;
         info.tcp_user_timeout = 1000;
-        let (transport, server_version, _) = connect(&info).await.unwrap();
+        let established = connect(&info).await.unwrap();
         let first = server.await.unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
 
-        assert!(matches!(transport, Transport::Unix(_)));
-        assert_eq!(server_version, 170000);
+        assert!(matches!(established.transport, Transport::Unix(_)));
+        assert_eq!(established.server_version, 170000);
         assert_eq!(i32::from_be_bytes(first[4..8].try_into().unwrap()), 196608);
         assert!(startup_pairs(&first).contains(&("user".to_string(), "test".to_string())));
+    }
+
+    const KEY_DATA: [u8; 8] = [0, 0, 0x10, 0x92, 0xde, 0xad, 0xbe, 0xef];
+    const CANCEL_REQUEST: [u8; 16] = [
+        0, 0, 0, 16, 0x04, 0xd2, 0x16, 0x2e, 0, 0, 0x10, 0x92, 0xde, 0xad, 0xbe, 0xef,
+    ];
+
+    /// Read a startup packet and accept the login, sending `key_data` as `BackendKeyData`.
+    async fn accept_login(
+        stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+        key_data: &[u8],
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut len = [0u8; 4];
+        stream.read_exact(&mut len).await.unwrap();
+        let mut startup = vec![0; i32::from_be_bytes(len) as usize - 4];
+        stream.read_exact(&mut startup).await.unwrap();
+        let version = b"server_version\x0017.0\x00";
+        let mut reply = vec![b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'S'];
+        reply.extend((4 + version.len() as i32).to_be_bytes());
+        reply.extend(version);
+        reply.push(b'K');
+        reply.extend((4 + key_data.len() as i32).to_be_bytes());
+        reply.extend(key_data);
+        reply.extend([b'Z', 0, 0, 0, 5, b'I']);
+        stream.write_all(&reply).await.unwrap();
+    }
+
+    async fn read_cancel(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> [u8; 16] {
+        use tokio::io::AsyncReadExt;
+
+        let mut request = [0u8; 16];
+        stream.read_exact(&mut request).await.unwrap();
+        request
+    }
+
+    /// Answer an SSLRequest with `S` and complete the handshake with the self-signed fixture.
+    async fn accept_tls(
+        mut tcp: tokio::net::TcpStream,
+    ) -> tokio_rustls::server::TlsStream<tokio::net::TcpStream> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut ssl_request = [0u8; 8];
+        tcp.read_exact(&mut ssl_request).await.unwrap();
+        assert_eq!(ssl_request[4..], 80877103u32.to_be_bytes());
+        tcp.write_all(b"S").await.unwrap();
+        accept_direct_tls(tcp).await
+    }
+
+    /// Complete a TLS handshake the client starts without an SSLRequest, as `sslnegotiation=direct` does.
+    async fn accept_direct_tls(
+        tcp: tokio::net::TcpStream,
+    ) -> tokio_rustls::server::TlsStream<tokio::net::TcpStream> {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        let certs = CertificateDer::pem_file_iter(fixture("server_ec.crt"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_file(fixture("server_ec_pkcs8.key")).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        tokio_rustls::TlsAcceptor::from(Arc::new(config))
+            .accept(tcp)
+            .await
+            .unwrap()
+    }
+
+    async fn cancel_off_runtime(handle: CancelHandle) -> Result<(), ReplicationError> {
+        tokio::task::spawn_blocking(move || handle.cancel())
+            .await
+            .unwrap()
+    }
+
+    /// The key a server sends in `BackendKeyData` goes back to that server as a CancelRequest.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancel_request_carries_the_startup_key_to_the_same_server() {
+        let (listener, info) = listener_and_info(SslMode::Disable).await;
+        let server = tokio::spawn(async move {
+            let (mut session, _) = listener.accept().await.unwrap();
+            accept_login(&mut session, &KEY_DATA).await;
+            let (mut cancel, _) = listener.accept().await.unwrap();
+            (session, read_cancel(&mut cancel).await)
+        });
+
+        let handle = connect(&info)
+            .await
+            .unwrap()
+            .cancel
+            .expect("a cancel handle");
+        cancel_off_runtime(handle).await.unwrap();
+        assert_eq!(server.await.unwrap().1, CANCEL_REQUEST);
+    }
+
+    /// A connection that negotiated TLS sends its CancelRequest over TLS too, so the key never travels in the clear.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tls_connection_sends_its_cancel_request_over_tls() {
+        let (listener, info) = listener_and_info(SslMode::Require).await;
+        let server = tokio::spawn(async move {
+            let (session, _) = listener.accept().await.unwrap();
+            let mut session = accept_tls(session).await;
+            accept_login(&mut session, &KEY_DATA).await;
+            let (cancel, _) = listener.accept().await.unwrap();
+            let mut cancel = accept_tls(cancel).await;
+            (session, read_cancel(&mut cancel).await)
+        });
+
+        let established = connect(&info).await.unwrap();
+        assert!(matches!(established.transport, Transport::Tls(_)));
+        cancel_off_runtime(established.cancel.expect("a cancel handle"))
+            .await
+            .unwrap();
+        assert_eq!(server.await.unwrap().1, CANCEL_REQUEST);
+    }
+
+    /// A server that refuses TLS to the cancel connection of a TLS connection gets no request, whatever `sslmode` allowed at connect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tls_connection_sends_no_cancel_request_when_tls_is_refused() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (listener, mut info) = listener_and_info(SslMode::Prefer).await;
+        // A client that sent the key anyway would wait for a close that never comes.
+        info.connect_timeout = 5;
+        let server = tokio::spawn(async move {
+            let (session, _) = listener.accept().await.unwrap();
+            let mut session = accept_tls(session).await;
+            accept_login(&mut session, &KEY_DATA).await;
+            let (mut cancel, _) = listener.accept().await.unwrap();
+            let mut ssl_request = [0u8; 8];
+            cancel.read_exact(&mut ssl_request).await.unwrap();
+            cancel.write_all(b"N").await.unwrap();
+            let mut sent = Vec::new();
+            cancel.read_to_end(&mut sent).await.unwrap();
+            (session, sent)
+        });
+
+        let established = connect(&info).await.unwrap();
+        assert!(matches!(established.transport, Transport::Tls(_)));
+        let err = cancel_off_runtime(established.cancel.expect("a cancel handle"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("refused TLS"), "{err}");
+        assert_eq!(server.await.unwrap().1, b"");
+    }
+
+    /// A failed direct TLS handshake falls back to an SSLRequest at the server the connection reached, not wherever the conninfo's host now leads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_direct_tls_cancel_falls_back_to_the_server_the_connection_reached() {
+        let (listener, mut info) = listener_and_info(SslMode::Require).await;
+        info.sslnegotiation = super::super::conninfo::SslNegotiation::Direct;
+        let server = tokio::spawn(async move {
+            let (session, _) = listener.accept().await.unwrap();
+            let mut session = accept_direct_tls(session).await;
+            accept_login(&mut session, &KEY_DATA).await;
+            // Refuse the direct handshake, as a server older than PostgreSQL 17 does.
+            drop(listener.accept().await.unwrap());
+            let (cancel, _) = listener.accept().await.unwrap();
+            let mut cancel = accept_tls(cancel).await;
+            (session, read_cancel(&mut cancel).await)
+        });
+
+        let established = connect(&info).await.unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        info.port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let handle = CancelHandle::new(&info, &established.transport, &KEY_DATA).unwrap();
+        cancel_off_runtime(handle).await.unwrap();
+        assert_eq!(server.await.unwrap().1, CANCEL_REQUEST);
+    }
+
+    /// A connection over a Unix-domain socket sends its CancelRequest to the same socket.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_unix_socket_connection_sends_its_cancel_request_to_the_same_socket() {
+        let dir = std::env::temp_dir().join(format!("pgws-c{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.join(".s.PGSQL.6544")).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut session, _) = listener.accept().await.unwrap();
+            accept_login(&mut session, &KEY_DATA).await;
+            let (mut cancel, _) = listener.accept().await.unwrap();
+            (session, read_cancel(&mut cancel).await)
+        });
+
+        let mut info = test_conninfo(SslMode::Disable, None);
+        info.host = dir.to_str().unwrap().to_string();
+        info.port = 6544;
+        let handle = connect(&info)
+            .await
+            .unwrap()
+            .cancel
+            .expect("a cancel handle");
+        cancel_off_runtime(handle).await.unwrap();
+        let request = server.await.unwrap().1;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(request, CANCEL_REQUEST);
+    }
+
+    /// `BackendKeyData` too short to hold a key gives no handle, rather than one whose request the server cannot match.
+    #[tokio::test]
+    async fn backend_key_data_without_a_key_gives_no_cancel_handle() {
+        let (listener, info) = listener_and_info(SslMode::Disable).await;
+        let server = tokio::spawn(async move {
+            let (mut session, _) = listener.accept().await.unwrap();
+            accept_login(&mut session, &KEY_DATA[..7]).await;
+            session
+        });
+
+        assert!(connect(&info).await.unwrap().cancel.is_none());
+        drop(server.await.unwrap());
+    }
+
+    /// A server that never closes the cancel connection costs one `connect_timeout`, then the cancel fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancel_request_left_open_by_the_server_times_out() {
+        let (listener, mut info) = listener_and_info(SslMode::Disable).await;
+        info.connect_timeout = 1;
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut session, _) = listener.accept().await.unwrap();
+            accept_login(&mut session, &KEY_DATA).await;
+            let (mut cancel, _) = listener.accept().await.unwrap();
+            let request = read_cancel(&mut cancel).await;
+            let _ = released.await;
+            (session, cancel, request)
+        });
+
+        let handle = connect(&info)
+            .await
+            .unwrap()
+            .cancel
+            .expect("a cancel handle");
+        let err = cancel_off_runtime(handle).await.unwrap_err();
+        assert!(err.to_string().contains("timed out after 1s"), "{err}");
+        release.send(()).unwrap();
+        assert_eq!(server.await.unwrap().2, CANCEL_REQUEST);
     }
 
     /// A socket that is not there is a connection error like a refused TCP connect,

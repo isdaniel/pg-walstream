@@ -957,6 +957,7 @@ dependencies = [
  "codspeed-criterion-compat",
  "futures",
  "futures-core",
+ "libc",
  "loom",
  "memchr",
  "pg-walstream-macros",
