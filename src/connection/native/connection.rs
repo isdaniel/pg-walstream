@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+use super::cancel::CancelHandle;
 use super::conninfo::ConnInfo;
 use super::startup::{self, Transport};
 use super::{copy, copy_out, query, wire};
@@ -171,6 +172,8 @@ struct Worker {
     read_buf: BytesMut,
     server_ver: i32,
     alive: Arc<AtomicBool>,
+    /// Handed to the `NativeConnection` once the connection is up.
+    cancel: Option<CancelHandle>,
 }
 
 impl Worker {
@@ -486,13 +489,17 @@ impl WorkerInit {
             WorkerInit::Connect { conninfo, alive } => {
                 let info = ConnInfo::parse(&conninfo)?;
                 debug!("worker connect: parsed conninfo, host={}", info.host);
-                let (transport, server_ver, read_buf) = startup::connect(&info).await?;
-                debug!("worker connect: startup complete, version={}", server_ver);
+                let established = startup::connect(&info).await?;
+                debug!(
+                    "worker connect: startup complete, version={}",
+                    established.server_version
+                );
                 Ok(Worker {
-                    transport,
-                    read_buf,
-                    server_ver,
+                    transport: established.transport,
+                    read_buf: established.read_buf,
+                    server_ver: established.server_version,
                     alive,
+                    cancel: established.cancel,
                 })
             }
             #[cfg(test)]
@@ -509,6 +516,7 @@ impl WorkerInit {
                     read_buf: BytesMut::new(),
                     server_ver,
                     alive,
+                    cancel: None,
                 })
             }
         }
@@ -518,15 +526,15 @@ impl WorkerInit {
 /// Build the transport and report the outcome back to the connecting thread.
 ///
 /// Abandons the handshake as soon as an async caller stops waiting, so a cancelled `connect_async` releases its socket and thread promptly.
-async fn build_and_report(init: WorkerInit, mut ready: Reply<Result<i32>>) -> Option<Worker> {
+async fn build_and_report(init: WorkerInit, mut ready: Reply<Result<Ready>>) -> Option<Worker> {
     let built = tokio::select! {
         biased;
         () = ready.closed() => return None,
         built = init.build() => built,
     };
     match built {
-        Ok(worker) => {
-            ready.send(Ok(worker.server_ver));
+        Ok(mut worker) => {
+            ready.send(Ok((worker.server_ver, worker.cancel.take())));
             Some(worker)
         }
         Err(e) => {
@@ -536,6 +544,9 @@ async fn build_and_report(init: WorkerInit, mut ready: Reply<Result<i32>>) -> Op
     }
 }
 
+/// The server version and cancel handle a worker reports once connected.
+type Ready = (i32, Option<CancelHandle>);
+
 /// Entry point for the dedicated worker thread.
 ///
 /// Builds a current-thread runtime, establishes the transport, reports the
@@ -544,7 +555,7 @@ async fn build_and_report(init: WorkerInit, mut ready: Reply<Result<i32>>) -> Op
 fn run_worker(
     init: WorkerInit,
     mut cmd_rx: mpsc::UnboundedReceiver<Command>,
-    ready: Reply<Result<i32>>,
+    ready: Reply<Result<Ready>>,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -680,6 +691,8 @@ pub struct NativeConnection {
     alive: Arc<AtomicBool>,
     /// Set while an async command awaits its reply. Still set afterwards only when that future was dropped mid-reply.
     command_in_flight: bool,
+    /// `None` when the server sent no usable `BackendKeyData`.
+    cancel: Option<CancelHandle>,
 }
 
 /// Which COPY sub-protocol the transport is inside, and that mode's state.
@@ -778,7 +791,7 @@ impl NativeConnection {
             let (cmd_tx, worker, alive) = Self::spawn_worker(conninfo, Reply::Async(ready_tx))?;
             // The worker is never joined here: a failed handshake ends its thread on its own, and joining would block the executor.
             match ready_rx.await {
-                Ok(Ok(server_ver)) => Ok(Self::threaded(cmd_tx, worker, server_ver, alive)),
+                Ok(Ok(ready)) => Ok(Self::threaded(cmd_tx, worker, ready, alive)),
                 Ok(Err(e)) => Err(e),
                 Err(_) => Err(Self::worker_exited_before_connecting()),
             }
@@ -818,13 +831,14 @@ impl NativeConnection {
         Ok(Self::inline(worker, handle, alive))
     }
 
-    fn inline(worker: Worker, handle: tokio::runtime::Handle, alive: Arc<AtomicBool>) -> Self {
+    fn inline(mut worker: Worker, handle: tokio::runtime::Handle, alive: Arc<AtomicBool>) -> Self {
         alive.store(true, Ordering::Relaxed);
         let server_ver = worker.server_ver;
         debug!(
             "Connected to PostgreSQL {} via native rustls (inline)",
             server_ver
         );
+        let cancel = worker.cancel.take();
         Self {
             driver: Driver::Inline {
                 worker,
@@ -836,6 +850,7 @@ impl NativeConnection {
             copy: CopyMode::Idle,
             alive,
             command_in_flight: false,
+            cancel,
         }
     }
 
@@ -844,7 +859,7 @@ impl NativeConnection {
         let (ready_tx, ready_rx) = std_mpsc::channel();
         let (cmd_tx, worker, alive) = Self::spawn_worker(conninfo, Reply::Blocking(ready_tx))?;
         match ready_rx.recv() {
-            Ok(Ok(server_ver)) => Ok(Self::threaded(cmd_tx, worker, server_ver, alive)),
+            Ok(Ok(ready)) => Ok(Self::threaded(cmd_tx, worker, ready, alive)),
             Ok(Err(e)) => {
                 let _ = worker.join();
                 Err(e)
@@ -858,7 +873,7 @@ impl NativeConnection {
 
     fn spawn_worker(
         conninfo: &str,
-        ready: Reply<Result<i32>>,
+        ready: Reply<Result<Ready>>,
     ) -> Result<(
         mpsc::UnboundedSender<Command>,
         std::thread::JoinHandle<()>,
@@ -889,7 +904,7 @@ impl NativeConnection {
     fn threaded(
         cmd_tx: mpsc::UnboundedSender<Command>,
         worker: std::thread::JoinHandle<()>,
-        server_ver: i32,
+        (server_ver, cancel): Ready,
         alive: Arc<AtomicBool>,
     ) -> Self {
         alive.store(true, Ordering::Relaxed);
@@ -905,6 +920,7 @@ impl NativeConnection {
             copy: CopyMode::Idle,
             alive,
             command_in_flight: false,
+            cancel,
         }
     }
 
@@ -1340,6 +1356,13 @@ impl NativeConnection {
         self.server_ver
     }
 
+    /// A handle that asks the server to cancel this connection's running command, usable after the connection is gone.
+    ///
+    /// `None` when the server sent no usable `BackendKeyData`.
+    pub(crate) fn cancel_handle(&self) -> Option<CancelHandle> {
+        self.cancel.clone()
+    }
+
     // ── Physical replication and backup ─────────────────────────────────
 
     /// Start physical replication.
@@ -1697,7 +1720,7 @@ impl NativeConnection {
             .unwrap();
 
         // The worker adopts the socket on its own reactor and reports back.
-        let server_ver = ready_rx
+        let (server_ver, _) = ready_rx
             .recv()
             .expect("null worker exited before init")
             .expect("null worker failed to adopt the test socket");
@@ -1714,6 +1737,7 @@ impl NativeConnection {
             copy: CopyMode::Idle,
             alive,
             command_in_flight: false,
+            cancel: None,
         };
         (conn, peer)
     }
@@ -1753,6 +1777,7 @@ impl NativeConnection {
             copy: CopyMode::Idle,
             alive,
             command_in_flight: false,
+            cancel: None,
         }
     }
 
@@ -2224,6 +2249,7 @@ mod tests {
                 copy: CopyMode::Idle,
                 alive: Arc::new(AtomicBool::new(true)),
                 command_in_flight: false,
+                cancel: None,
             };
             (conn, server)
         })
@@ -2318,6 +2344,7 @@ mod tests {
             copy: CopyMode::Idle,
             alive: Arc::new(AtomicBool::new(true)),
             command_in_flight: false,
+            cancel: None,
         };
         assert!(!conn.can_block());
         let err = conn.exec("IDENTIFY_SYSTEM").unwrap_err().to_string();
@@ -2349,6 +2376,7 @@ mod tests {
             copy: CopyMode::Idle,
             alive: Arc::new(AtomicBool::new(true)),
             command_in_flight: false,
+            cancel: None,
         };
         conn.terminate_nowait();
 
@@ -2388,6 +2416,7 @@ mod tests {
             copy: CopyMode::Replication, // skip the replication-mode gate
             alive: Arc::new(AtomicBool::new(true)),
             command_in_flight: false,
+            cancel: None,
         };
 
         // Server streams two WAL messages; the inline read path drains both.
@@ -2422,6 +2451,7 @@ mod tests {
             read_buf: BytesMut::new(),
             server_ver: 160000,
             alive: Arc::new(AtomicBool::new(true)),
+            cancel: None,
         };
         (worker, server)
     }
@@ -2463,6 +2493,7 @@ mod tests {
             copy: CopyMode::Out { rx: None },
             alive: Arc::new(AtomicBool::new(true)),
             command_in_flight: false,
+            cancel: None,
         };
         (conn, server)
     }
@@ -3077,6 +3108,7 @@ mod tests {
             copy: CopyMode::Idle,
             alive: Arc::new(AtomicBool::new(true)),
             command_in_flight: false,
+            cancel: None,
         };
         (conn, server)
     }

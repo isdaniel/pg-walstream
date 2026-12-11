@@ -24,6 +24,8 @@ mod commands;
 mod libpq;
 
 #[cfg(all(feature = "libpq", not(feature = "rustls-tls")))]
+pub(crate) use libpq::CancelHandle;
+#[cfg(all(feature = "libpq", not(feature = "rustls-tls")))]
 pub use libpq::{PgReplicationConnection, PgResult};
 
 // ── rustls-tls backend ──────────────────────────────────────────────────────
@@ -31,5 +33,7 @@ pub use libpq::{PgReplicationConnection, PgResult};
 #[cfg(feature = "rustls-tls")]
 pub(crate) mod native;
 
+#[cfg(feature = "rustls-tls")]
+pub(crate) use native::CancelHandle;
 #[cfg(feature = "rustls-tls")]
 pub use native::{NativeConnection as PgReplicationConnection, NativePgResult as PgResult};

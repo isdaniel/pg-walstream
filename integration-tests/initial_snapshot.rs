@@ -624,7 +624,8 @@ async fn slot_already_exists_yields_unavailable() {
 }
 
 /// A `snapshot()` cancelled while `CREATE_REPLICATION_SLOT` waits must not leave
-/// the slot for the next attempt to mistake for a pre-existing subscription.
+/// the slot for the next attempt to mistake for a pre-existing subscription, nor
+/// its walsender waiting on the open transaction.
 #[tokio::test]
 #[ignore = "requires live PostgreSQL with wal_level=logical"]
 async fn snapshot_cancelled_during_slot_creation_leaves_no_slot() {
@@ -672,17 +673,32 @@ async fn snapshot_cancelled_during_slot_creation_leaves_no_slot() {
             () = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
     }
+    let walsender = probe_count(
+        &probe
+            .exec(&format!(
+                "SELECT active_pid FROM pg_replication_slots WHERE slot_name = '{slot}'"
+            ))
+            .expect("walsender pid"),
+    );
     drop(snapshot);
-    blocker.exec("COMMIT").expect("commit");
 
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while count(&mut probe) != 0 {
+    while count(&mut probe) != 0
+        || probe_count(
+            &probe
+                .exec(&format!(
+                    "SELECT count(*) FROM pg_stat_activity WHERE pid = {walsender}"
+                ))
+                .expect("count walsender"),
+        ) != 0
+    {
         assert!(
             std::time::Instant::now() < deadline,
-            "the cancelled snapshot left slot {slot} behind"
+            "the cancelled snapshot left slot {slot} or its walsender behind the open transaction"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    blocker.exec("COMMIT").expect("commit");
     // Later checkpoints or walsender exits must not resurrect it.
     tokio::time::sleep(Duration::from_secs(16)).await;
     assert_eq!(count(&mut probe), 0, "slot {slot} reappeared");

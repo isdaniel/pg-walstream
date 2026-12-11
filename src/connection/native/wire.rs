@@ -157,6 +157,21 @@ pub(super) fn build_ssl_request() -> BytesMut {
     buf
 }
 
+/// The longest secret key protocol 3.2 allows in `BackendKeyData`.
+pub(super) const MAX_CANCEL_KEY_LEN: usize = 256;
+
+/// Build a CancelRequest for the backend `process_id` holding `secret_key`.
+pub(super) fn build_cancel_request(process_id: i32, secret_key: &[u8]) -> BytesMut {
+    debug_assert!(secret_key.len() <= MAX_CANCEL_KEY_LEN);
+    let len = 12 + secret_key.len();
+    let mut buf = BytesMut::with_capacity(len);
+    buf.put_i32(len as i32); // lossless, at most 12 + MAX_CANCEL_KEY_LEN
+    buf.put_i32(80877102); // cancel request code = 1234 << 16 | 5678
+    buf.put_i32(process_id);
+    buf.put_slice(secret_key);
+    buf
+}
+
 /// `[tag][length][s\0]`: the frame shared by Query, PasswordMessage and CopyFail.
 fn cstr_frame(tag: u8, s: &str) -> BytesMut {
     let body_len = 4 + s.len() + 1;
