@@ -1807,13 +1807,13 @@ impl PgReplicationConnection {
 
     /// A handle that asks the server to cancel this connection's running command, usable after the connection is gone.
     ///
-    /// `None` when the connection has no socket, or when it is encrypted and libpq is older than 17, whose only cancel would send the key in plaintext.
+    /// `None` when the connection has no socket, or when it is encrypted and libpq is older than 17.6, whose only safe cancel would send the key in plaintext.
     pub(crate) fn cancel_handle(&self) -> Option<CancelHandle> {
-        self.cancel_handle_with(EncryptedCancelApi::get())
+        self.cancel_handle_with(EncryptedCancelApi::load())
     }
 
-    /// [`cancel_handle`](Self::cancel_handle) through `api`, or as a libpq older than 17 when it is `None`.
-    fn cancel_handle_with(&self, api: Option<&'static EncryptedCancelApi>) -> Option<CancelHandle> {
+    /// [`cancel_handle`](Self::cancel_handle) through `api`, or as a libpq older than 17.6 when it is `None`.
+    fn cancel_handle_with(&self, api: Option<EncryptedCancelApi>) -> Option<CancelHandle> {
         // SAFETY: `self.conn` is a live `PGconn` or null, which every function below accepts.
         unsafe {
             if PQsocket(self.conn) < 0 {
@@ -1824,7 +1824,7 @@ impl PgReplicationConnection {
                     .map(|cancel| CancelHandle(CancelRoute::Encrypted(cancel, api)));
             }
             if PQsslInUse(self.conn) != 0 || PQgssEncInUse(self.conn) != 0 {
-                warn!("libpq before 17 cannot encrypt a cancel request, so this encrypted connection gets none");
+                warn!("libpq before 17.6 cannot safely encrypt a cancel request, so this encrypted connection gets none");
                 return None;
             }
             ptr::NonNull::new(PQgetCancel(self.conn))
@@ -2020,51 +2020,56 @@ impl Drop for PgReplicationConnection {
 // # Safety: `PgReplicationConnection` wraps `*mut PGconn` which is neither `Send` nor `Sync` by default because of the raw pointer.  We implement `Send` manually because the connection can safely be moved to another thread.  All access goes through `&mut self`, so only one task ever touches the libpq handle at a time.
 unsafe impl Send for PgReplicationConnection {}
 
+type CancelCreateFn = unsafe extern "C" fn(*mut PGconn) -> *mut PGcancelConn;
+type CancelBlockingFn = unsafe extern "C" fn(*mut PGcancelConn) -> c_int;
+type CancelErrorMessageFn = unsafe extern "C" fn(*const PGcancelConn) -> *mut c_char;
+type CancelFinishFn = unsafe extern "C" fn(*mut PGcancelConn);
+
+// Checks each signature against pq-sys. A call would link the symbol and fail against a libpq older than 17, an unused constant links none.
+const _: CancelCreateFn = PQcancelCreate;
+const _: CancelBlockingFn = PQcancelBlocking;
+const _: CancelErrorMessageFn = PQcancelErrorMessage;
+const _: CancelFinishFn = PQcancelFinish;
+
+/// libpq 17.0 to 17.5 crash in a cancel created for a connection given only a `hostaddr`.
+const SAFE_ENCRYPTED_CANCEL_LIBPQ: c_int = 170_006;
+
 /// libpq 17's cancel API, which encrypts a cancel request as its connection was encrypted.
 ///
 /// Found among the loaded symbols at run time, so the crate still links against an older libpq.
+#[derive(Clone, Copy)]
 struct EncryptedCancelApi {
     /// Allocates a cancel connection that copies the key, options and server address it needs, so it outlives the `PGconn`.
-    create: unsafe extern "C" fn(*mut PGconn) -> *mut PGcancelConn,
-    blocking: unsafe extern "C" fn(*mut PGcancelConn) -> c_int,
+    create: CancelCreateFn,
+    blocking: CancelBlockingFn,
     /// The message stays owned by the cancel connection and valid until the next call on it.
-    error_message: unsafe extern "C" fn(*const PGcancelConn) -> *mut c_char,
+    error_message: CancelErrorMessageFn,
     /// Frees what `create` allocated.
-    finish: unsafe extern "C" fn(*mut PGcancelConn),
+    finish: CancelFinishFn,
 }
 
 impl EncryptedCancelApi {
-    /// The API of the libpq this process loaded, `None` before libpq 17.
-    fn get() -> Option<&'static Self> {
-        static API: std::sync::LazyLock<Option<EncryptedCancelApi>> =
-            std::sync::LazyLock::new(|| {
-                let create = loaded_symbol(c"PQcancelCreate")?;
-                let blocking = loaded_symbol(c"PQcancelBlocking")?;
-                let error_message = loaded_symbol(c"PQcancelErrorMessage")?;
-                let finish = loaded_symbol(c"PQcancelFinish")?;
-                // SAFETY: each symbol is the libpq function of the field's signature, as pq-sys binds it.
-                unsafe {
-                    Some(EncryptedCancelApi {
-                        create: std::mem::transmute::<
-                            *mut c_void,
-                            unsafe extern "C" fn(*mut PGconn) -> *mut PGcancelConn,
-                        >(create),
-                        blocking: std::mem::transmute::<
-                            *mut c_void,
-                            unsafe extern "C" fn(*mut PGcancelConn) -> c_int,
-                        >(blocking),
-                        error_message: std::mem::transmute::<
-                            *mut c_void,
-                            unsafe extern "C" fn(*const PGcancelConn) -> *mut c_char,
-                        >(error_message),
-                        finish: std::mem::transmute::<
-                            *mut c_void,
-                            unsafe extern "C" fn(*mut PGcancelConn),
-                        >(finish),
-                    })
-                }
-            });
-        API.as_ref()
+    /// The API of the libpq this process loaded, `None` before libpq 17.6.
+    fn load() -> Option<Self> {
+        // SAFETY: `PQlibVersion` takes no argument and only returns a constant.
+        if unsafe { PQlibVersion() } < SAFE_ENCRYPTED_CANCEL_LIBPQ {
+            return None;
+        }
+        let create = loaded_symbol(c"PQcancelCreate")?;
+        let blocking = loaded_symbol(c"PQcancelBlocking")?;
+        let error_message = loaded_symbol(c"PQcancelErrorMessage")?;
+        let finish = loaded_symbol(c"PQcancelFinish")?;
+        // SAFETY: each address is the loaded libpq's function of that name, whose signature the constants above check against pq-sys.
+        unsafe {
+            Some(Self {
+                create: std::mem::transmute::<*mut c_void, CancelCreateFn>(create),
+                blocking: std::mem::transmute::<*mut c_void, CancelBlockingFn>(blocking),
+                error_message: std::mem::transmute::<*mut c_void, CancelErrorMessageFn>(
+                    error_message,
+                ),
+                finish: std::mem::transmute::<*mut c_void, CancelFinishFn>(finish),
+            })
+        }
     }
 }
 
@@ -2082,7 +2087,7 @@ pub(crate) struct CancelHandle(CancelRoute);
 #[derive(Clone, Copy)]
 enum CancelRoute {
     /// A libpq 17 cancel connection, encrypted as the connection was.
-    Encrypted(ptr::NonNull<PGcancelConn>, &'static EncryptedCancelApi),
+    Encrypted(ptr::NonNull<PGcancelConn>, EncryptedCancelApi),
     /// `PQcancel`, which never encrypts, so only for a connection that was not encrypted.
     Plain(ptr::NonNull<PGcancel>),
 }
@@ -3835,9 +3840,9 @@ mod tests {
         )
     }
 
-    /// The cancel routes this libpq offers: libpq 17's when it is loaded, and always the one older libpq has.
-    fn cancel_routes() -> Vec<Option<&'static EncryptedCancelApi>> {
-        EncryptedCancelApi::get()
+    /// The cancel routes this libpq offers: libpq 17.6's when it is loaded, and always the one older libpq has.
+    fn cancel_routes() -> Vec<Option<EncryptedCancelApi>> {
+        EncryptedCancelApi::load()
             .into_iter()
             .map(Some)
             .chain([None])
@@ -3866,6 +3871,25 @@ mod tests {
                 "{encrypted_route}"
             );
         }
+    }
+
+    /// A cancel of a connection given only a `hostaddr` reaches its server through the route this libpq selects.
+    #[test]
+    fn a_cancel_of_a_hostaddr_only_connection_reaches_the_server() {
+        let server = StandIn::new(Greeting::Accept { standby: false });
+        let cancels = std::sync::Arc::clone(&server.cancels);
+        let conn = block_on(PgReplicationConnection::connect_async(&format!(
+            "hostaddr=127.0.0.1 port={} dbname=async user=async sslmode=disable gssencmode=disable connect_timeout=5",
+            server.port
+        )))
+        .unwrap();
+        conn.cancel_handle()
+            .expect("a cancel handle")
+            .cancel()
+            .unwrap();
+        drop(conn);
+        drop(server);
+        assert_eq!(cancels.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     /// A cancel sent after the server went away fails, and the error carries the reason the route's libpq API gave.

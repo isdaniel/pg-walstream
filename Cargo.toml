@@ -44,7 +44,7 @@ pg-walstream-macros = { workspace = true, optional = true }
 
 # libpq backend (opt-in) — pq-sys: raw FFI to the system libpq via pkg-config, with pre-generated bindings (no libclang/bindgen at build time).
 pq-sys = { version = "0.7.10", optional = true }
-# dlsym, to find libpq 17's encrypted cancel API without failing to link against an older libpq.
+# dlsym, to find libpq 17.6's encrypted cancel API without failing to link against an older libpq.
 libc = { version = "0.2.185", optional = true }
 
 # rustls-tls

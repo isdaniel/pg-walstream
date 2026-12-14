@@ -306,7 +306,7 @@ impl LogicalReplicationStream {
     /// before `CREATE_REPLICATION_SLOT` and whose creation was cancelled gets a
     /// cancel request for its walsender, then is dropped from a background
     /// thread over a fresh connection. The libpq backend sends no cancel request
-    /// for a TLS or GSS-encrypted connection when libpq is older than 17, so
+    /// for a TLS or GSS-encrypted connection when libpq is older than 17.6, so
     /// there the drop waits until the blocking transaction ends.
     ///
     /// No control-plane round-trip has a statement deadline on either backend,
