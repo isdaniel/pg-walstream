@@ -2036,7 +2036,7 @@ const SAFE_ENCRYPTED_CANCEL_LIBPQ: c_int = 170_006;
 
 /// libpq 17's cancel API, which encrypts a cancel request as its connection was encrypted.
 ///
-/// Found among the loaded symbols at run time, so the crate still links against an older libpq.
+/// Found at run time in the libpq this crate calls, so the crate still links against an older libpq and never hands a `PGconn` to another libpq loaded in the process.
 #[derive(Clone, Copy)]
 struct EncryptedCancelApi {
     /// Allocates a cancel connection that copies the key, options and server address it needs, so it outlives the `PGconn`.
@@ -2055,11 +2055,16 @@ impl EncryptedCancelApi {
         if unsafe { PQlibVersion() } < SAFE_ENCRYPTED_CANCEL_LIBPQ {
             return None;
         }
-        let create = loaded_symbol(c"PQcancelCreate")?;
-        let blocking = loaded_symbol(c"PQcancelBlocking")?;
-        let error_message = loaded_symbol(c"PQcancelErrorMessage")?;
-        let finish = loaded_symbol(c"PQcancelFinish")?;
-        // SAFETY: each address is the loaded libpq's function of that name, whose signature the constants above check against pq-sys.
+        Self::found_in(&LinkedLibpq::open()?)
+    }
+
+    /// The API of the libpq in `libpq`, whose functions stay callable while that object stays loaded.
+    fn found_in(libpq: &LinkedLibpq) -> Option<Self> {
+        let create = libpq.symbol(c"PQcancelCreate")?;
+        let blocking = libpq.symbol(c"PQcancelBlocking")?;
+        let error_message = libpq.symbol(c"PQcancelErrorMessage")?;
+        let finish = libpq.symbol(c"PQcancelFinish")?;
+        // SAFETY: each address is the function of that name in the libpq `libpq` holds, whose signature the constants above check against pq-sys.
         unsafe {
             Some(Self {
                 create: std::mem::transmute::<*mut c_void, CancelCreateFn>(create),
@@ -2073,11 +2078,67 @@ impl EncryptedCancelApi {
     }
 }
 
-/// The address of `name` among the symbols the process has loaded.
-fn loaded_symbol(name: &CStr) -> Option<*mut c_void> {
-    // SAFETY: `name` is NUL-terminated, and `RTLD_DEFAULT` searches every loaded object.
-    let address = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
-    (!address.is_null()).then_some(address)
+/// A loaded object holding a libpq, open while its symbols are looked up.
+struct LinkedLibpq {
+    handle: ptr::NonNull<c_void>,
+    base: *mut c_void,
+}
+
+impl LinkedLibpq {
+    /// The object holding the libpq this crate calls.
+    fn open() -> Option<Self> {
+        Self::containing(libpq_anchor())
+    }
+
+    /// The object whose mapping contains `address`.
+    ///
+    /// An object `dlopen` cannot find by the name `dladdr` gives, as glibc names the main program by `argv[0]`, is searched through the main program's handle.
+    fn containing(address: *const c_void) -> Option<Self> {
+        let object = loaded_object(address)?;
+        // SAFETY: `dli_fname` is the NUL-terminated name `dladdr` gave for a loaded object, and `RTLD_NOLOAD` only takes one more reference to an object already loaded.
+        let named = unsafe { libc::dlopen(object.dli_fname, libc::RTLD_LAZY | libc::RTLD_NOLOAD) };
+        let handle = ptr::NonNull::new(named).or_else(|| {
+            // SAFETY: a null name opens the main program, which is always loaded.
+            ptr::NonNull::new(unsafe { libc::dlopen(ptr::null(), libc::RTLD_LAZY) })
+        })?;
+        Some(Self {
+            handle,
+            base: object.dli_fbase,
+        })
+    }
+
+    /// The address of `name` in this object. A lookup through the handle also searches the object's dependencies, so an address in any other object is refused.
+    fn symbol(&self, name: &CStr) -> Option<*mut c_void> {
+        // SAFETY: `handle` is open until drop, and `name` is NUL-terminated.
+        let address = unsafe { libc::dlsym(self.handle.as_ptr(), name.as_ptr()) };
+        if address.is_null() || loaded_object(address)?.dli_fbase != self.base {
+            return None;
+        }
+        Some(address)
+    }
+}
+
+impl Drop for LinkedLibpq {
+    fn drop(&mut self) {
+        // SAFETY: `handle` came from `dlopen` and is closed only here.
+        unsafe { libc::dlclose(self.handle.as_ptr()) };
+    }
+}
+
+/// An array private to the libpq this crate calls, which every libpq keeps in a function-local static.
+///
+/// A function pointer would not do, since a program built without PIE takes an imported function's address as its own PLT stub. Nor would the strings `PQresStatus` returns, which another libpq exporting `pgresStatus` can stand in for.
+fn libpq_anchor() -> *const c_void {
+    // SAFETY: `PQsslAttributeNames` accepts a null connection and only returns a pointer to a static array.
+    unsafe { PQsslAttributeNames(ptr::null_mut()) }.cast()
+}
+
+/// The loaded object whose mapping contains `address`.
+fn loaded_object(address: *const c_void) -> Option<libc::Dl_info> {
+    // SAFETY: `Dl_info` holds only pointers, for which all zeroes is a valid value.
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    // SAFETY: `dladdr` reads `address` only as a number and writes no more than one `Dl_info` to `info`.
+    (unsafe { libc::dladdr(address, &mut info) } != 0).then_some(info)
 }
 
 /// A request to cancel one connection's running command, which stays valid after that connection is finished.
@@ -3871,6 +3932,117 @@ mod tests {
                 "{encrypted_route}"
             );
         }
+    }
+
+    /// The object holding the libpq this crate calls, when it is a shared object of its own rather than part of this test program.
+    fn shared_libpq() -> Option<libc::Dl_info> {
+        let libpq = loaded_object(libpq_anchor())?;
+        let program = loaded_object(shared_libpq as *const c_void)?;
+        (libpq.dli_fbase != program.dli_fbase).then_some(libpq)
+    }
+
+    /// What the `PQsslAttributeNames` at `address` returns for a null connection, an array private to its libpq, kept only as an address.
+    fn anchor_returned_by(address: *mut c_void) -> *const c_void {
+        // SAFETY: every caller passes the address of a loaded libpq's `PQsslAttributeNames`, whose signature pq-sys declares as this one.
+        let attribute_names = unsafe {
+            std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(*mut PGconn) -> *const *const c_char,
+            >(address)
+        };
+        // SAFETY: `PQsslAttributeNames` accepts a null connection and returns a pointer to a static array libpq owns, which is compared and never read.
+        unsafe { attribute_names(ptr::null_mut()) }.cast()
+    }
+
+    /// A libpq of 17.6 or later loaded as its own shared object offers the encrypted cancel.
+    #[test]
+    fn a_shared_libpq_from_17_6_offers_the_encrypted_cancel() {
+        // SAFETY: `PQlibVersion` takes no argument and only returns a constant.
+        let recent = unsafe { PQlibVersion() } >= SAFE_ENCRYPTED_CANCEL_LIBPQ;
+        assert!(shared_libpq().is_none() || EncryptedCancelApi::load().is_some() == recent);
+    }
+
+    /// A function found in the linked libpq belongs to the copy this crate calls, is found whenever that libpq is a shared object, and a name resolved in another object is refused.
+    #[test]
+    fn the_linked_libpq_yields_only_its_own_symbols() {
+        let libpq = LinkedLibpq::open();
+        // Only a program without a dynamic loader, as a fully static one, finds no libpq object.
+        assert_eq!(libpq.is_some(), loaded_object(libpq_anchor()).is_some());
+        let anchor = libpq
+            .as_ref()
+            .and_then(|libpq| libpq.symbol(c"PQsslAttributeNames"))
+            .map(anchor_returned_by);
+        assert!(anchor.is_some() || shared_libpq().is_none());
+        assert!(anchor.is_none_or(|anchor| anchor == libpq_anchor()));
+        assert!(libpq.is_none_or(|libpq| libpq.symbol(c"malloc").is_none()));
+    }
+
+    /// The program's own object, which `dlopen` cannot find under the name `dladdr` gives, yields a libpq function only when it holds that libpq itself.
+    #[test]
+    fn the_program_yields_only_a_libpq_it_holds() {
+        let program =
+            LinkedLibpq::containing(the_program_yields_only_a_libpq_it_holds as *const c_void);
+        let found = program
+            .and_then(|program| program.symbol(c"PQsslAttributeNames"))
+            .map(anchor_returned_by);
+        assert!(found.is_none_or(|anchor| anchor == libpq_anchor() && shared_libpq().is_none()));
+    }
+
+    /// A second copy of libpq loaded privately, as a plugin's own libpq would be, yields its own functions, where a global lookup finds the first copy.
+    #[test]
+    fn a_privately_loaded_libpq_copy_yields_its_own_symbols() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::DirBuilderExt;
+        let Some(linked) = shared_libpq() else { return };
+        // SAFETY: `dli_fname` is the NUL-terminated name of the loaded linked libpq, which this crate keeps loaded for the whole test.
+        let source =
+            std::ffi::OsStr::from_bytes(unsafe { CStr::from_ptr(linked.dli_fname) }.to_bytes());
+        // Creating the directory fails if anything already exists at its path, so nothing another user placed there is written through.
+        let directory =
+            std::env::temp_dir().join(format!("pg-walstream-libpq-copy-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let copy = directory.join("libpq.so");
+        let path = CString::new(copy.as_os_str().as_bytes()).unwrap();
+        let loaded = std::fs::copy(source, &copy).map(|_| {
+            // SAFETY: `path` is NUL-terminated and outlives the call. `RTLD_LOCAL` keeps the copy's symbols out of the global scope every other test resolves through.
+            unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) }
+        });
+        std::fs::remove_dir_all(&directory).unwrap();
+        let handle = ptr::NonNull::new(loaded.unwrap()).expect("the copy loads");
+        // SAFETY: `handle` is open until the `dlclose` below, and the name is NUL-terminated.
+        let copy_attribute_names =
+            unsafe { libc::dlsym(handle.as_ptr(), c"PQsslAttributeNames".as_ptr()) };
+        let copy_anchor = anchor_returned_by(copy_attribute_names);
+        let copy_base = loaded_object(copy_anchor).unwrap().dli_fbase;
+        assert_ne!(copy_base, linked.dli_fbase);
+        // SAFETY: the name is NUL-terminated, and `RTLD_DEFAULT` searches the global scope.
+        let global = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"PQsslAttributeNames".as_ptr()) };
+        assert_ne!(loaded_object(global).unwrap().dli_fbase, copy_base);
+        let found = LinkedLibpq::containing(copy_anchor)
+            .and_then(|copy| copy.symbol(c"PQsslAttributeNames"))
+            .map(anchor_returned_by);
+        assert_eq!(found, Some(copy_anchor));
+        let api = LinkedLibpq::containing(copy_anchor)
+            .and_then(|copy| EncryptedCancelApi::found_in(&copy));
+        // SAFETY: `handle` is open until the `dlclose` below, and the name is NUL-terminated.
+        let copy_cancels =
+            !unsafe { libc::dlsym(handle.as_ptr(), c"PQcancelCreate".as_ptr()) }.is_null();
+        assert_eq!(api.is_some(), copy_cancels);
+        assert!(api.is_none_or(|api| {
+            [
+                api.create as *const c_void,
+                api.blocking as *const c_void,
+                api.error_message as *const c_void,
+                api.finish as *const c_void,
+            ]
+            .into_iter()
+            .all(|function| loaded_object(function).unwrap().dli_fbase == copy_base)
+        }));
+        // SAFETY: `handle` came from `dlopen` above, and nothing found in the copy is used after this.
+        unsafe { libc::dlclose(handle.as_ptr()) };
     }
 
     /// A cancel of a connection given only a `hostaddr` reaches its server through the route this libpq selects.
