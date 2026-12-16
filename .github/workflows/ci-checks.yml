@@ -18,7 +18,7 @@ jobs:
         rust: [stable, beta]
 
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
 
     - name: Install Rust
       uses: dtolnay/rust-toolchain@master
@@ -35,7 +35,7 @@ jobs:
         sudo apt-get install -y cmake
 
     - name: Cache cargo registry
-      uses: actions/cache@v5
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry
@@ -45,7 +45,7 @@ jobs:
           ${{ runner.os }}-cargo-
 
     - name: Cache target directory
-      uses: actions/cache@v5
+      uses: actions/cache@v6
       with:
         path: target
         key: ${{ runner.os }}-${{ matrix.rust }}-target-${{ hashFiles('**/Cargo.lock') }}
@@ -73,7 +73,7 @@ jobs:
     name: libpq backend (pq-sys, clean env)
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
 
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
@@ -90,7 +90,7 @@ jobs:
         sudo apt-get install -y libpq-dev libssl-dev pkg-config
 
     - name: Cache cargo registry
-      uses: actions/cache@v5
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry
@@ -121,7 +121,7 @@ jobs:
     # a dev-dependency (proptest 1.12) may need a newer compiler than the library does.
     # Keep the toolchain in step with `rust-version` in Cargo.toml.
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
 
     - name: Install Rust (MSRV)
       uses: dtolnay/rust-toolchain@master
@@ -134,7 +134,7 @@ jobs:
         sudo apt-get install -y libpq-dev libssl-dev pkg-config cmake
 
     - name: Cache cargo registry
-      uses: actions/cache@v5
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry
@@ -163,13 +163,13 @@ jobs:
     env:
       RUSTFLAGS: --cfg loom
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
 
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
 
     - name: Cache cargo registry
-      uses: actions/cache@v5
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry
@@ -190,7 +190,7 @@ jobs:
     # without touching this file.
     timeout-minutes: 30
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
 
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
@@ -201,7 +201,7 @@ jobs:
         sudo apt-get install -y libpq-dev libssl-dev pkg-config cmake
 
     - name: Cache cargo registry
-      uses: actions/cache@v5
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry
@@ -242,7 +242,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
 
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
@@ -259,7 +259,7 @@ jobs:
       uses: taiki-e/install-action@cargo-llvm-cov
 
     - name: Cache cargo registry
-      uses: actions/cache@v5
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry
@@ -300,7 +300,7 @@ jobs:
       run: cargo llvm-cov report --lcov --output-path lcov.info
 
     - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
       with:
         files: lcov.info
         flags: unit
@@ -347,7 +347,7 @@ jobs:
           --health-retries 5
 
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
 
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
@@ -364,7 +364,7 @@ jobs:
         sudo apt-get install -y libpq-dev pkg-config libssl-dev cmake
 
     - name: Cache cargo registry
-      uses: actions/cache@v5
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry
@@ -519,7 +519,7 @@ jobs:
 
     - name: Upload coverage to Codecov
       if: matrix.coverage && !cancelled()
-      uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v6
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
       with:
         files: lcov.info
         flags: integration
@@ -554,7 +554,7 @@ jobs:
           --health-retries 5
 
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
 
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
@@ -565,7 +565,7 @@ jobs:
         sudo apt-get install -y cmake pkg-config libssl-dev postgresql-client
 
     - name: Cache cargo registry
-      uses: actions/cache@v5
+      uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry

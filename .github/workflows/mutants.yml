@@ -15,7 +15,7 @@ jobs:
     # Scope and exclusions live in .cargo/mutants.toml. Not run per PR: every mutant is a rebuild.
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable

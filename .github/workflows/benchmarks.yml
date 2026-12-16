@@ -17,7 +17,7 @@ jobs:
     # becomes by 2026-11-19. Move back to ubuntu-latest once it supports it.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup Rust toolchain + cargo-codspeed
         uses: moonrepo/setup-rust@v1
@@ -30,7 +30,7 @@ jobs:
         run: cargo codspeed build --no-default-features --features std
 
       - name: Run benchmarks
-        uses: CodSpeedHQ/action@v4
+        uses: CodSpeedHQ/action@v5
         with:
           mode: simulation
           run: cargo codspeed run
