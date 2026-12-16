@@ -1,0 +1,39 @@
+name: Dependency Audit
+
+# ci.yml's `security` job runs `cargo audit` on every PR and push, but it never fires while the repo
+# is idle, so a new advisory goes unseen. Run it weekly too. cargo-deny covers what cargo-audit does
+# not (licenses, bans, sources) and runs whenever the dependency graph changes.
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - macros/Cargo.toml
+      - deny.toml
+      - .github/workflows/audit.yml
+
+permissions:
+  contents: read
+
+jobs:
+  deny:
+    name: cargo-deny (licenses, bans, sources)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v5
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: taiki-e/install-action@f5cc7d03683debe65c662bee726969071a274f04 # cargo-deny
+    - run: cargo deny check bans licenses sources
+
+  audit:
+    name: cargo-audit (weekly)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v5
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: taiki-e/install-action@edc66f659937b25053eb3c2c7df64ad723da45a4 # cargo-audit
+    - run: cargo audit
