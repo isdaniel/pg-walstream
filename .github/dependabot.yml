@@ -1,0 +1,48 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: chore
+    groups:
+      actions:
+        patterns: ["*"]
+    ignore:
+      # The tool is chosen by the pinned ref (`@<sha> # cargo-deny`); a version bump would drop it.
+      - dependency-name: taiki-e/install-action
+
+  # lockfile-only: raising a root requirement leaves every example's own Cargo.lock unsatisfiable,
+  # which the `--locked` "Examples build" job then fails on. Requirement bumps stay manual.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    versioning-strategy: lockfile-only
+    cooldown:
+      default-days: 3
+    commit-message:
+      prefix: chore
+    groups:
+      cargo:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directories:
+      - /examples/*
+      - /fuzz
+      - /load-tests
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 3
+    commit-message:
+      prefix: chore
+    groups:
+      examples:
+        patterns: ["*"]
+    ignore:
+      # 3.0.0 is a `compile_error!` tombstone; 2.0.1 is the last bincode that compiles.
+      - dependency-name: bincode
+        update-types: ["version-update:semver-major"]
