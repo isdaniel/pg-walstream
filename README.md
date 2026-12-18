@@ -461,3 +461,8 @@ Upgrade notes are in the [`docs/upgrading`](docs/upgrading) folder, one file per
 Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). This project is licensed under the [BSD 3-Clause License](LICENSE).
 
 Author: Daniel Shih (dog830228@gmail.com)
+
+## Resources
+
+- [Blog post](https://isdaniel.github.io/pg-walstream-rust-postgresql-wal-streaming/)
+- [Blog homepage](https://isdaniel.github.io/)
