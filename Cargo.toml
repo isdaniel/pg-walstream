@@ -30,7 +30,7 @@ rust-version = "1.88"
 pg-walstream-macros = { path = "macros", version = "=0.11.0" }
 
 [dependencies]
-tokio = { version = "1.54.2", features = ["io-util", "net", "time", "macros", "rt", "rt-multi-thread"], optional = true }
+tokio = { version = "1.55.1", features = ["io-util", "net", "time", "macros", "rt", "rt-multi-thread"], optional = true }
 tokio-util = { version = "0.7.20", optional = true }
 serde = { version = "1.0.230", default-features = false, features = ["derive", "rc", "alloc"] }
 chrono = { version = "0.4.46", default-features = false, features = ["serde", "alloc"] }
@@ -38,14 +38,14 @@ bytes = { version = "1.12.2", default-features = false, features = ["serde"] }
 tracing = { version = "0.1.45", default-features = false }
 futures-core = { version = "0.3.34", default-features = false }
 memchr = { version = "2.8.4", default-features = false }
-smallvec = { version = "1.16.6", features = ["serde"] }
+smallvec = { version = "1.16.7", features = ["serde"] }
 sqlstate = "0.2"
 pg-walstream-macros = { workspace = true, optional = true }
 
 # libpq backend (opt-in) — pq-sys: raw FFI to the system libpq via pkg-config, with pre-generated bindings (no libclang/bindgen at build time).
 pq-sys = { version = "0.7.10", optional = true }
 # dlsym, to find libpq 17.6's encrypted cancel API without failing to link against an older libpq.
-libc = { version = "0.2.191", optional = true }
+libc = { version = "0.2.192", optional = true }
 
 # rustls-tls
 tokio-rustls = { version = "0.26.6", optional = true }
@@ -88,7 +88,7 @@ rustls-tls = [
 ]
 
 [dev-dependencies]
-tokio = { version = "1.54.2", features = ["full", "test-util"] }
+tokio = { version = "1.55.1", features = ["full", "test-util"] }
 criterion = { package = "codspeed-criterion-compat", version = "5.0.3", features = ["html_reports"] }
 futures = "0.3.34"
 serde_bytes = "0.11.19"
